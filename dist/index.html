@@ -1,114 +1,509 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="en">
 	<head>
+		<meta charset="UTF-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<meta name="color-scheme" content="light dark" />
 		<title>PasskyAPI-JS</title>
 		<style>
-			body,
-			html {
-				height: 100%;
-				width: 100%;
-				margin: 0;
-				display: flex;
-				flex-direction: row;
+			:root {
+				--background: #f5f6fa;
+				--surface: #ffffff;
+				--sunken: #f0f1f6;
+				--border: #e2e4ec;
+				--text: #191c27;
+				--muted: #626879;
+				--accent: #4f46e5;
+				--accent-text: #ffffff;
+				--danger: #dc2626;
+				--green: #15803d;
+				--green-soft: #dcfce7;
+				--amber: #a16207;
+				--amber-soft: #fef3c7;
+				--red-soft: #fee2e2;
+				--radius: 12px;
+				font-family:
+					system-ui,
+					-apple-system,
+					"Segoe UI",
+					Roboto,
+					sans-serif;
+				font-size: 15px;
+				color: var(--text);
+				background: var(--background);
 			}
 
-			.left-div,
-			.right-div {
+			@media (prefers-color-scheme: dark) {
+				:root {
+					--background: #0f1117;
+					--surface: #171a23;
+					--sunken: #11131a;
+					--border: #2a2f3d;
+					--text: #e7e9f0;
+					--muted: #9aa1b4;
+					--accent: #818cf8;
+					--accent-text: #0f1117;
+					--danger: #f87171;
+					--green: #4ade80;
+					--green-soft: #14532d55;
+					--amber: #fbbf24;
+					--amber-soft: #78350f55;
+					--red-soft: #7f1d1d55;
+				}
+			}
+
+			* {
+				box-sizing: border-box;
+			}
+
+			body {
+				margin: 0;
+			}
+
+			h1,
+			h2,
+			h3,
+			h4,
+			p {
+				margin: 0;
+			}
+
+			a {
+				color: var(--accent);
+			}
+
+			[hidden] {
+				display: none !important;
+			}
+
+			.layout {
+				display: grid;
+				grid-template-columns: minmax(0, 1fr) minmax(320px, 420px);
+				min-height: 100vh;
+			}
+
+			.main {
+				padding: 32px clamp(16px, 4vw, 48px) 64px;
+				display: flex;
+				flex-direction: column;
+				gap: 20px;
+				max-width: 980px;
+				width: 100%;
+				margin: 0 auto;
+			}
+
+			.hero {
+				display: flex;
+				justify-content: space-between;
+				gap: 24px;
+				align-items: flex-start;
+			}
+
+			.brand h1 {
+				font-size: 28px;
+				letter-spacing: -0.02em;
+			}
+
+			.brand p {
+				margin-top: 6px;
+				max-width: 560px;
+			}
+
+			.links {
+				display: flex;
+				gap: 14px;
+				padding-top: 8px;
+				font-weight: 500;
+			}
+
+			.stack {
+				display: flex;
+				flex-direction: column;
+				gap: 20px;
+			}
+
+			.card {
+				background: var(--surface);
+				border: 1px solid var(--border);
+				border-radius: var(--radius);
+				padding: 20px;
+				display: flex;
+				flex-direction: column;
+				gap: 14px;
+			}
+
+			.card h3 {
+				font-size: 17px;
+			}
+
+			.card h4 {
+				font-size: 14px;
+				margin-top: 8px;
+			}
+
+			.server-row {
+				display: flex;
+				gap: 12px;
+				align-items: flex-end;
+			}
+
+			.server-row .field {
 				flex: 1;
 			}
 
-			.left-div {
-				margin: 0em 1em;
+			.muted {
+				color: var(--muted);
 			}
 
-			.right-div {
-				background-color: lightgray;
-				overflow: auto;
-				border-left: 1px solid black;
+			.small {
+				font-size: 13px;
 			}
 
-			.response {
+			.warning {
+				background: var(--amber-soft);
+				color: var(--amber);
+				border-radius: 8px;
+				padding: 10px 12px;
+				font-size: 14px;
+			}
+
+			.grid {
+				display: grid;
+				grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+				gap: 12px;
+			}
+
+			.field {
+				display: flex;
+				flex-direction: column;
+				gap: 6px;
+				font-size: 13px;
+				font-weight: 500;
+				color: var(--muted);
+			}
+
+			.input {
+				font: inherit;
+				font-size: 14px;
+				color: var(--text);
+				background: var(--sunken);
+				border: 1px solid var(--border);
+				border-radius: 8px;
+				padding: 9px 11px;
+				width: 100%;
+			}
+
+			.input:focus {
+				outline: 2px solid var(--accent);
+				outline-offset: 1px;
+			}
+
+			textarea.input {
+				resize: vertical;
+			}
+
+			.row {
+				display: flex;
+				flex-wrap: wrap;
+				gap: 8px;
+				align-items: center;
+			}
+
+			.button {
+				font: inherit;
+				font-size: 14px;
+				font-weight: 600;
+				border-radius: 8px;
+				padding: 8px 14px;
+				border: 1px solid var(--border);
+				background: var(--surface);
+				color: var(--text);
+				cursor: pointer;
+			}
+
+			.button:hover {
+				filter: brightness(0.97);
+			}
+
+			.button.primary {
+				background: var(--accent);
+				border-color: var(--accent);
+				color: var(--accent-text);
+			}
+
+			.button.danger {
+				color: var(--danger);
+				border-color: var(--danger);
+				background: transparent;
+			}
+
+			.button.ghost {
+				background: transparent;
+				border-color: transparent;
+				color: var(--muted);
+				padding: 6px 10px;
+			}
+
+			.button.ghost:hover {
+				color: var(--text);
+				background: var(--sunken);
+			}
+
+			.tabs {
+				display: flex;
+				gap: 4px;
+				background: var(--sunken);
+				border: 1px solid var(--border);
+				border-radius: 10px;
+				padding: 4px;
+				width: fit-content;
+			}
+
+			.tab {
+				font: inherit;
+				font-weight: 600;
+				font-size: 14px;
+				border: 0;
+				border-radius: 7px;
+				padding: 7px 16px;
+				background: transparent;
+				color: var(--muted);
+				cursor: pointer;
+			}
+
+			.tab[aria-selected="true"] {
+				background: var(--surface);
+				color: var(--text);
+				box-shadow: 0 1px 2px #0000001a;
+			}
+
+			.chips {
+				display: flex;
+				flex-wrap: wrap;
+				gap: 6px;
+			}
+
+			.chips:empty {
+				display: none;
+			}
+
+			.badge {
+				font-size: 12px;
+				font-weight: 600;
+				border-radius: 999px;
+				padding: 3px 9px;
+				background: var(--sunken);
+				color: var(--muted);
+				border: 1px solid var(--border);
+			}
+
+			.badge.green {
+				background: var(--green-soft);
+				color: var(--green);
+				border-color: transparent;
+			}
+
+			.badge.amber {
+				background: var(--amber-soft);
+				color: var(--amber);
+				border-color: transparent;
+			}
+
+			.editor {
+				display: flex;
+				flex-direction: column;
+				gap: 12px;
+				padding: 14px;
+				border-radius: 10px;
+				background: var(--sunken);
+			}
+
+			.editor .input {
+				background: var(--surface);
+			}
+
+			.items-header {
+				display: flex;
+				justify-content: space-between;
+				align-items: center;
+			}
+
+			.items {
+				list-style: none;
 				margin: 0;
-				border-bottom: 1px solid black;
-				padding: 0.7em 1em;
-				font-family: monospace;
+				padding: 0;
+				border: 1px solid var(--border);
+				border-radius: 10px;
+			}
+
+			.items:empty {
+				display: none;
+			}
+
+			.item {
+				display: flex;
+				justify-content: space-between;
+				align-items: center;
+				gap: 12px;
+				padding: 10px 12px;
+				flex-wrap: wrap;
+			}
+
+			.item + .item {
+				border-top: 1px solid var(--border);
+			}
+
+			.item-main {
+				display: flex;
+				flex-direction: column;
+				gap: 3px;
+				min-width: 0;
+			}
+
+			.item-title {
+				display: flex;
+				align-items: center;
+				gap: 8px;
+				flex-wrap: wrap;
+			}
+
+			.star {
+				color: var(--amber);
+			}
+
+			code {
+				font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+				font-size: 13px;
+			}
+
+			code.block {
+				display: block;
+				padding: 8px 10px;
+				background: var(--sunken);
+				border-radius: 8px;
+				overflow-wrap: anywhere;
+			}
+
+			.codes {
+				display: grid;
+				grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+				gap: 6px;
+			}
+
+			.codes code {
+				background: var(--sunken);
+				border-radius: 6px;
+				padding: 6px 8px;
+				text-align: center;
+			}
+
+			.setup {
+				display: flex;
+				flex-direction: column;
+				gap: 10px;
+			}
+
+			.log {
+				border-left: 1px solid var(--border);
+				background: var(--surface);
+				position: sticky;
+				top: 0;
+				height: 100vh;
+				display: flex;
+				flex-direction: column;
+			}
+
+			.log-header {
+				display: flex;
+				justify-content: space-between;
+				align-items: center;
+				padding: 18px 20px;
+				border-bottom: 1px solid var(--border);
+			}
+
+			.log-header h2 {
+				font-size: 16px;
+			}
+
+			.log-empty {
+				padding: 20px;
+				font-size: 14px;
+			}
+
+			.log-list {
+				list-style: none;
+				margin: 0;
+				padding: 0;
+				overflow: auto;
+				flex: 1;
+			}
+
+			.log-entry {
+				padding: 12px 20px;
+				border-bottom: 1px solid var(--border);
+			}
+
+			.log-title {
+				display: flex;
+				align-items: center;
+				gap: 8px;
+				font-size: 14px;
+			}
+
+			.log-title .muted {
+				margin-left: auto;
+				font-size: 12px;
+			}
+
+			.log-dot {
+				width: 8px;
+				height: 8px;
+				border-radius: 50%;
+				background: var(--green);
+				flex-shrink: 0;
+			}
+
+			.log-entry.failed .log-dot {
+				background: var(--danger);
+			}
+
+			.log-entry pre {
+				margin: 8px 0 0;
+				padding: 10px;
+				border-radius: 8px;
+				background: var(--sunken);
+				font-size: 12px;
+				max-height: 260px;
+				overflow: auto;
 				white-space: pre-wrap;
-				word-wrap: break-word;
+				overflow-wrap: anywhere;
 			}
 
-			.green {
-				background-color: #d4edda;
+			.log-entry.failed pre {
+				background: var(--red-soft);
 			}
 
-			.red {
-				background-color: #f8d7da;
-			}
+			@media (max-width: 900px) {
+				.layout {
+					grid-template-columns: 1fr;
+				}
 
-			th {
-				padding: 10px;
-			}
+				.log {
+					position: static;
+					height: auto;
+					max-height: 70vh;
+					border-left: 0;
+					border-top: 1px solid var(--border);
+				}
 
-			td {
-				padding: 10px;
+				.hero {
+					flex-direction: column;
+				}
 			}
 		</style>
 	</head>
 	<body>
-		<div class="left-div">
-			<h1><a href="https://github.com/Rabbit-Company/PasskyAPI-JS" target="_blank">PasskyAPI-JS</a></h1>
-
-			<div id="login-page">
-				<label for="server">Server:</label>
-				<input id="server" type="text" value="http://localhost:8080" /><br /><br />
-
-				<label for="username">Username:</label>
-				<input id="username" type="text" /><br /><br />
-
-				<label for="email">Email:</label>
-				<input id="email" type="email" /><br /><br />
-
-				<label for="password">Password:</label>
-				<input id="password" type="password" /><br /><br />
-
-				<button id="btn-create-account">Create Account</button>
-				<button id="btn-get-token">Get Token</button>
-			</div>
-
-			<div id="loggedin-page" style="display: none">
-				<h4>Account</h4>
-				<div>
-					<button id="btn-get-account-data">Get Data</button>
-					<button id="btn-delete-account">Delete</button>
-				</div>
-				<h4>Passwords</h4>
-				<div>
-					<input type="number" id="input-passwords-id" placeholder="ID" /><br />
-					<input type="text" id="input-passwords-website" placeholder="Website" /><br />
-					<input type="text" id="input-passwords-username" placeholder="Username" /><br />
-					<input type="password" id="input-passwords-password" placeholder="Password" /><br />
-					<textarea id="input-passwords-message" placeholder="Message"></textarea><br />
-					<button id="btn-save-password">Save Password</button>
-					<button id="btn-edit-password">Edit Password</button>
-				</div>
-				<br />
-				<table id="table-passwords" border="1">
-					<tr>
-						<th>ID</th>
-						<th>Website</th>
-						<th>Username</th>
-						<th>Password</th>
-						<th>Message</th>
-						<th>Action</th>
-					</tr>
-				</table>
-				<br />
-				<div>
-					<button id="btn-delete-passwords">Delete Passwords</button>
-				</div>
-			</div>
-		</div>
-		<div id="responses" class="right-div"></div>
-
+		<noscript>This page needs JavaScript.</noscript>
 		<script type="module" src="index.js"></script>
 	</body>
 </html>

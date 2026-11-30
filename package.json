@@ -1,21 +1,29 @@
 {
 	"name": "@rabbit-company/passky-api",
-	"version": "8.1.0",
-	"description": "API for Passky Client",
+	"version": "10.0.0",
+	"description": "Client library for Passky Server: Argon2id key derivation, XChaCha20-Poly1305 vault encryption and the REST API",
 	"main": "./module/passky.js",
 	"browser": "./module/passky.js",
+	"types": "./module/passky.d.ts",
+	"exports": {
+		".": {
+			"types": "./module/passky.d.ts",
+			"default": "./module/passky.js"
+		}
+	},
 	"type": "module",
+	"sideEffects": false,
 	"homepage": "https://github.com/Rabbit-Company/PasskyAPI-JS",
 	"funding": "https://rabbit-company.com/donation",
 	"author": "Rabbit Company <info@rabbit-company.com>",
 	"license": "MIT",
 	"private": false,
 	"scripts": {
-		"build": "bun run build.ts"
+		"build": "bun run build.ts",
+		"test": "bun test",
+		"typecheck": "tsc --noEmit"
 	},
 	"files": [
-		"module/validate.js",
-		"module/validate.d.ts",
 		"module/passky.js",
 		"module/passky.d.ts"
 	],
@@ -35,20 +43,21 @@
 		"api",
 		"password",
 		"manager",
-		"security"
+		"security",
+		"argon2id",
+		"xchacha20-poly1305",
+		"password-manager"
 	],
 	"devDependencies": {
-		"@rabbit-company/logger": "npm:@jsr/rabbit-company__logger@4.0.1",
-		"@rabbit-company/password-generator": "npm:@jsr/rabbit-company__password-generator@2.2.0",
-		"@types/bun": "^1.1.14",
-		"bun-plugin-dts": "^0.3.0"
+		"@rabbit-company/logger": "^5.6.1",
+		"@types/bun": "^1.4.5",
+		"bun-plugin-dts": "^0.4.0",
+		"typescript": "^5.9.3"
 	},
 	"dependencies": {
-		"@rabbit-company/argon2id": "npm:@jsr/rabbit-company__argon2id@2.1.0",
-		"@rabbit-company/blake2b": "npm:@jsr/rabbit-company__blake2b@2.1.1",
-		"@rabbit-company/password-entropy": "npm:@jsr/rabbit-company__password-entropy@2.1.1"
-	},
-	"peerDependencies": {
-		"typescript": "^5.7.2"
+		"@rabbit-company/argon2id": "^2.2.0",
+		"@rabbit-company/blake2b": "^2.1.0",
+		"@rabbit-company/webauthn": "^1.0.1",
+		"@rabbit-company/xchacha20": "^2.4.0"
 	}
 }

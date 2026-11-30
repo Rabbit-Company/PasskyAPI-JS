@@ -1,0 +1,37 @@
+{
+	"client": "Passky Desktop 8.1.3",
+	"username": "e2eorig8",
+	"password": "Correct-Horse-Battery-Staple-E2e-2026!xQ7",
+	"entries": [
+		{
+			"id": 3,
+			"website": "fsOlBFYAdMKuQcKVwqBKY8OaXicFYsKow7fDsMOuank4BRMKD0krwpbChgjCjcKsw7wgwrdUf8KWwqk/CQ==",
+			"username": "LkzDtknDswPDi8KnInVqwqvDkcK5bHgPRcOmwqnCvQ3Cn2wswoArw5zCth9LwpI0EsOHQjPDohdcAmt5wrNAw6zCjcKCKsOBcMOFZn3Cv8KXB8ObLMKJw6zDqUlqwpbClsOPFAt1w41Tw6l0w456w6/DjA==",
+			"password": "MyvDq1bDjcOGJhwnccO6w4LDtBjCqcOQP8KjacKMXFwaw5YMOB93wrjDnE9ewq/DujknXMKqw5E6KMOiwqfCok7CsA==",
+			"message": "w4zDvcK1K8KHd8OVw7rDonXCtsKuPsOjw5rCgMONBC8ePUbCsMOqMmlzEsKHOxjDvSTCjys="
+		},
+		{
+			"id": 4,
+			"website": "J8OowqHCvsKNbhZXdcKtCcKwWcKSw4/ClxUPwrtmOzjCjsOZwotowokkKiYswo1wf8KTKk9iRMKrTnTChW0eDMOSwrfCjMOiwp1hO8OMwqXDrcO4ZcKwFm3DukfDmsOkw6bCkA==",
+			"username": "wqg/w5YyIcKRL8Khwo3CicOgLm3CsBzCoMK4wq8lTWFlZTzDj0kgBVfCscKWwr8RQg==",
+			"password": "X8OfwprDpVRQwofCky5Td8Odw6XCicK1w7rDmsKgw6cLw7DDrsOALMOqwoMVEcOWw5YSWMOc",
+			"message": "SHHDusKCwqU1MnzDvRzDucOif8K2FMOrwoM9wpTCsUHCrFXDgMODSHIlQx0="
+		}
+	],
+	"plaintext": [
+		{
+			"website": "SecretWebsite-56841",
+			"username": "<img src=x onerror=\"document.title='PWNED-username'\">",
+			"password": "ImportedSecret-56841!",
+			"message": "note-56841"
+		},
+		{
+			"website": "x'onerror='document.title=\"PWNED-website\"'",
+			"username": "plainuser",
+			"password": "Secret2!",
+			"message": "name2"
+		}
+	],
+	"authenticationHash": "02187331362e7bdd98af5b7cf3078465454ff375b42afdc08691aa5b823f9084b8dffa8ae0029ac5d1ddb07edcb06cf9133e8991c3d4075783064a9b909cc029",
+	"encryptionKey": "7cf28298f8e94b809e3bb3b51b4ed9eda71cb44244334c9bdf5c26e546561c1d5d9be274a64e55cd856fd905eb64b6f9627ebdda8de21d9be07cb986b63a358b"
+}

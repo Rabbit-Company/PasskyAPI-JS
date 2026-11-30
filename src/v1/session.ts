@@ -1,0 +1,853 @@
+import Blake2b from "@rabbit-company/blake2b";
+import type { RequestOptionsJSON } from "@rabbit-company/webauthn";
+
+import { PasskyError } from "../errors.ts";
+import { createKdf, deriveKeys, isKdfDowngrade, type AccountKeys, type KdfParameters } from "../kdf.ts";
+import Validate from "../validate.ts";
+import {
+	decryptEntries,
+	decryptEntry,
+	encryptChanges,
+	encryptEntry,
+	entryTimes,
+	reencryptEntries,
+	validateEntry,
+	type DecryptedVault,
+	type EncryptedEntry,
+	type Entry,
+	type EntryTimes,
+	type StoredEncryptedEntry,
+	type StoredEntry,
+} from "../vault.ts";
+import { PasskyApiError, invalidInput, translated } from "./errors.ts";
+import { call, type CallOptions, type Method } from "./http.ts";
+import * as shape from "./shape.ts";
+import type { AccountDetails, SecondFactor, SecondFactorMethod, SecurityKey, SecurityKeyAuthenticator, SecurityKeyCreator, TotpSetup } from "./types.ts";
+
+/** Fields to change on one item, identified by its id. */
+export type EntryChange = { id: number } & Partial<Entry>;
+
+/** The vault from {@link PasskySession.passwords}. */
+export interface Vault extends DecryptedVault {
+	/** The items as the server sent them, for an offline copy that can be decrypted later with {@link PasskySession.decrypt}. */
+	encrypted: StoredEncryptedEntry[];
+}
+
+type Opener = (token: string, account: AccountDetails) => PasskySession;
+
+/** A vault key in a form that can be saved as JSON. Xchacha20poly1305 keys are base64. */
+export type StoredVaultKey = { format: "legacy"; key: string } | { format: "xchacha20poly1305"; key: string };
+
+/**
+ * A session saved as JSON by {@link PasskySession.snapshot}. It holds the session token and, unless the session is
+ * locked, the vault key. Store it only where the platform keeps secrets safe.
+ */
+export interface SessionSnapshot {
+	/** URL of the `/api/v1` endpoint. */
+	base: string;
+	/** Session token. */
+	token: string;
+	/** The account when the snapshot was taken. */
+	account: AccountDetails;
+	/** A hash that confirms the master password on unlock. It can not be used to sign in. */
+	check: string;
+	/** The keys, or `null` when the session was locked. */
+	keys: { authenticationHash: string; vaultKey: StoredVaultKey } | null;
+}
+
+function toBase64(bytes: Uint8Array): string {
+	return btoa(String.fromCharCode(...bytes));
+}
+
+function fromBase64(text: string): Uint8Array {
+	return Uint8Array.from(atob(text), (character) => character.charCodeAt(0));
+}
+
+function storedKeys(value: unknown): AccountKeys | null {
+	if (value === null) return null;
+
+	const keys = value as SessionSnapshot["keys"];
+	const vaultKey = keys?.vaultKey;
+	if (!keys || typeof keys.authenticationHash !== "string" || !Validate.hash(keys.authenticationHash) || !vaultKey || typeof vaultKey.key !== "string")
+		throw new PasskyApiError("INVALID_SNAPSHOT", "The saved session is damaged.");
+
+	if (vaultKey.format === "legacy" && /^[a-f0-9]{128}$/.test(vaultKey.key))
+		return { authenticationHash: keys.authenticationHash, vaultKey: { format: "legacy", key: vaultKey.key } };
+	if (vaultKey.format === "xchacha20poly1305") {
+		try {
+			const key = fromBase64(vaultKey.key);
+			if (key.length === 32) return { authenticationHash: keys.authenticationHash, vaultKey: { format: "xchacha20poly1305", key } };
+		} catch {}
+	}
+
+	throw new PasskyApiError("INVALID_SNAPSHOT", "The saved session is damaged.");
+}
+
+function unlockCheck(authenticationHash: string): string {
+	return Blake2b.hash(authenticationHash, "passky-unlock");
+}
+
+function sameText(a: string, b: string): boolean {
+	let difference = a.length ^ b.length;
+	for (let index = 0; index < Math.max(a.length, b.length); index += 1) difference |= (a.charCodeAt(index) || 0) ^ (b.charCodeAt(index) || 0);
+
+	return difference === 0;
+}
+
+function locked(): PasskyApiError {
+	return new PasskyApiError("LOCKED", "Unlock the vault to continue.");
+}
+
+/**
+ * A sign in that waits for a second factor. Get one from {@link Passky.signIn} or {@link PasskySession.renew}.
+ *
+ * @example
+ * ```ts
+ * import { Passky } from "@rabbit-company/passky-api";
+ * import { authenticate } from "@rabbit-company/webauthn/browser";
+ *
+ * const result = await new Passky("https://eu.passky.org").signIn("ana.novak", "4d7f2a9c1e8b");
+ * if (result.secondFactor) {
+ * 	const session = result.secondFactor.methods.includes("security-key")
+ * 		? await result.secondFactor.useSecurityKey(authenticate)
+ * 		: await result.secondFactor.submit({ otp: "492039" });
+ * }
+ * ```
+ */
+export class SecondFactorChallenge {
+	/** The second factors the account accepts. */
+	methods: SecondFactorMethod[] = [];
+	private securityKeyOptions: RequestOptionsJSON | null = null;
+
+	/**
+	 * Creates a challenge. Use {@link Passky.signIn} instead.
+	 *
+	 * @param base - URL of the `/api/v1` endpoint.
+	 * @param username - The account's username.
+	 * @param kdf - The account's key derivation settings.
+	 * @param authenticationHash - The hash derived from the master password.
+	 * @param opener - Turns the new token into a session.
+	 */
+	constructor(
+		private readonly base: URL,
+		readonly username: string,
+		private readonly kdf: string | null,
+		private readonly authenticationHash: string,
+		private readonly opener: Opener,
+	) {}
+
+	/**
+	 * Takes the methods and security key options from a `SECOND_FACTOR_REQUIRED` error.
+	 *
+	 * @param error - An error thrown while signing in.
+	 * @returns `true` when the error asked for a second factor.
+	 */
+	accept(error: unknown): boolean {
+		if (!(error instanceof PasskyApiError) || error.code !== "SECOND_FACTOR_REQUIRED") return false;
+
+		this.methods = shape.secondFactorMethods(error.details.methods);
+		this.securityKeyOptions = (error.details.securityKey as RequestOptionsJSON | undefined) ?? null;
+		return true;
+	}
+
+	/**
+	 * Sends the sign in request with an optional second factor.
+	 *
+	 * @param factor - The second factor, or `{}` for none.
+	 * @returns The new session.
+	 */
+	async open(factor: SecondFactor | Record<string, never>): Promise<PasskySession> {
+		const response = await call(this.base, "POST", "sessions", { body: { username: this.username, password: this.authenticationHash, ...factor } });
+		const { token } = shape.session(response);
+		const account = shape.account(response.account);
+
+		if (account.username !== this.username || account.kdf !== this.kdf) throw new PasskyApiError("INVALID_RESPONSE", "Server sent an invalid response.");
+
+		return this.opener(token, account);
+	}
+
+	/**
+	 * Answers the challenge with a code.
+	 *
+	 * @param factor - `{ otp }` for an authenticator app or YubiKey, or `{ backupCode }`.
+	 * @returns The new session.
+	 * @throws {PasskyApiError} When the code is wrong or too many wrong codes were tried.
+	 */
+	submit(factor: SecondFactor): Promise<PasskySession> {
+		return this.open(factor);
+	}
+
+	/**
+	 * Answers the challenge with a security key.
+	 *
+	 * @param authenticate - Asks the browser for the security key, for example `authenticate` from `@rabbit-company/webauthn/browser`.
+	 * @returns The new session.
+	 * @throws {PasskyApiError} With `SECURITY_KEY_UNAVAILABLE` when the account or server has no security keys.
+	 */
+	async useSecurityKey(authenticate: SecurityKeyAuthenticator): Promise<PasskySession> {
+		if (!this.methods.includes("security-key")) throw new PasskyApiError("SECURITY_KEY_UNAVAILABLE", "This account has no security key.");
+
+		if (!this.securityKeyOptions) {
+			try {
+				await this.open({});
+			} catch (error) {
+				if (!this.accept(error)) throw error;
+			}
+		}
+
+		const options = this.securityKeyOptions;
+		this.securityKeyOptions = null;
+		if (!options) throw new PasskyApiError("SECURITY_KEY_UNAVAILABLE", "This server does not support security keys.");
+
+		return this.open({ securityKey: await authenticate(options) });
+	}
+}
+
+function passwordId(id: number): number {
+	if (!Validate.passwordId(id)) throw invalidInput("id", "Password id is invalid.");
+	return id;
+}
+
+function yubiKeyId(id: string): string {
+	if (!/^[cbdefghijklnrtuv]{12}$/i.test(id)) throw invalidInput("id", "YubiKey id is invalid.");
+	return id;
+}
+
+function securityKeyId(id: string): string {
+	if (!/^[A-Za-z0-9_-]{1,1400}$/.test(id)) throw invalidInput("id", "Security key id is invalid.");
+	return id;
+}
+
+/**
+ * A signed in account. It holds the session token and the keys that encrypt the vault. Keys are derived on the
+ * device and never sent to the server.
+ *
+ * @example
+ * ```ts
+ * import { emptyEntry, Passky } from "@rabbit-company/passky-api";
+ *
+ * const { session } = await new Passky("https://eu.passky.org").signIn("ana.novak", "4d7f2a9c1e8b");
+ * if (session) {
+ * 	await session.addPassword(emptyEntry({ website: "github.com", username: "ana.novak", password: "9f3b7c21d6e4" }));
+ * 	const { entries } = await session.passwords();
+ * 	session.lock();
+ * }
+ * ```
+ */
+export class PasskySession {
+	private keys: AccountKeys | null;
+	private check: string;
+	#shown = new Map<number, StoredEncryptedEntry>();
+
+	/**
+	 * Creates a session. Use {@link Passky.signIn} or {@link PasskySession.restore} instead.
+	 *
+	 * @param base - URL of the `/api/v1` endpoint.
+	 * @param token - Session token.
+	 * @param details - The account.
+	 * @param keys - Keys derived from the master password.
+	 */
+	constructor(
+		private readonly base: URL,
+		private token: string,
+		private details: AccountDetails,
+		keys: AccountKeys,
+	) {
+		this.keys = keys;
+		this.check = unlockCheck(keys.authenticationHash);
+	}
+
+	/**
+	 * Restores a session saved with {@link PasskySession.snapshot}.
+	 *
+	 * @param snapshot - The saved session.
+	 * @returns The session, locked when the snapshot was taken while locked.
+	 * @throws {PasskyApiError} With `INVALID_SNAPSHOT` when the snapshot is damaged or was changed.
+	 */
+	static restore(snapshot: SessionSnapshot): PasskySession {
+		const invalid = () => new PasskyApiError("INVALID_SNAPSHOT", "The saved session is damaged.");
+		if (
+			!snapshot ||
+			typeof snapshot !== "object" ||
+			typeof snapshot.base !== "string" ||
+			typeof snapshot.token !== "string" ||
+			typeof snapshot.check !== "string"
+		)
+			throw invalid();
+		if (!/^[A-Za-z0-9_-]{43}$/.test(snapshot.token) || !/^[a-f0-9]{128}$/.test(snapshot.check)) throw invalid();
+
+		const base = Validate.serverUrl(snapshot.base);
+		if (!base?.pathname.endsWith("/api/v1/")) throw invalid();
+
+		const account = shape.account(snapshot.account);
+		const keys = storedKeys(snapshot.keys);
+		if (keys && !sameText(unlockCheck(keys.authenticationHash), snapshot.check)) throw invalid();
+
+		const session = new PasskySession(base, snapshot.token, account, keys ?? { authenticationHash: "", vaultKey: { format: "legacy", key: "" } });
+		session.check = snapshot.check;
+		session.keys = keys;
+
+		return session;
+	}
+
+	/**
+	 * Saves the session as JSON, for example to keep it across app restarts. Call {@link PasskySession.lock} first to
+	 * leave the vault key out.
+	 *
+	 * @returns The session snapshot.
+	 */
+	snapshot(): SessionSnapshot {
+		const keys = this.keys;
+		const vaultKey: StoredVaultKey | null = keys
+			? keys.vaultKey.format === "legacy"
+				? { format: "legacy", key: keys.vaultKey.key }
+				: { format: "xchacha20poly1305", key: toBase64(keys.vaultKey.key) }
+			: null;
+
+		return {
+			base: this.base.href,
+			token: this.token,
+			account: this.account,
+			check: this.check,
+			keys: keys && vaultKey ? { authenticationHash: keys.authenticationHash, vaultKey } : null,
+		};
+	}
+
+	/**
+	 * Creates the second factor challenge for a sign in. Use {@link Passky.signIn} instead.
+	 *
+	 * @param base - URL of the `/api/v1` endpoint.
+	 * @param username - The account's username.
+	 * @param kdf - The account's key derivation settings.
+	 * @param keys - Keys derived from the master password.
+	 * @returns A challenge that opens a session with these keys.
+	 */
+	static challenge(base: URL, username: string, kdf: string | null, keys: AccountKeys): SecondFactorChallenge {
+		return new SecondFactorChallenge(base, username, kdf, keys.authenticationHash, (token, account) => new PasskySession(base, token, account, keys));
+	}
+
+	/** Whether the vault key was removed with {@link PasskySession.lock}. */
+	get locked(): boolean {
+		return this.keys === null;
+	}
+
+	/** The account's username. */
+	get username(): string {
+		return this.details.username;
+	}
+
+	/** The account's key derivation settings, or `null` for accounts that were never upgraded. */
+	get kdf(): string | null {
+		return this.details.kdf;
+	}
+
+	/** A copy of the account details from the last refresh. */
+	get account(): AccountDetails {
+		return structuredClone(this.details);
+	}
+
+	#key(): AccountKeys {
+		if (!this.token) throw new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401);
+		if (!this.keys) throw locked();
+		return this.keys;
+	}
+
+	async #request(method: Method, path: string, options: Omit<CallOptions, "token"> = {}, renewable = true): Promise<any> {
+		if (!this.token) throw new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401);
+		this.#key();
+
+		try {
+			return await call(this.base, method, path, { ...options, token: this.token });
+		} catch (error) {
+			if (!renewable || !(error instanceof PasskyApiError) || error.code !== "UNAUTHORIZED") throw error;
+			if ((await this.renew().catch(() => error)) !== null) throw error;
+
+			return this.#request(method, path, options, false);
+		}
+	}
+
+	async #confirm(masterPassword: string): Promise<string> {
+		const { authenticationHash, vaultKey } = await translated(deriveKeys(this.username, masterPassword, this.kdf));
+		if (vaultKey.format === "xchacha20poly1305") vaultKey.key.fill(0);
+		if (!sameText(unlockCheck(authenticationHash), this.check)) throw new PasskyApiError("INVALID_PASSWORD", "The master password is incorrect.", 403);
+
+		return authenticationHash;
+	}
+
+	/**
+	 * Checks a master password on the device, without a request.
+	 *
+	 * @param masterPassword - The password to check.
+	 * @returns Whether it is this account's master password.
+	 */
+	async verifyMasterPassword(masterPassword: string): Promise<boolean> {
+		try {
+			await this.#confirm(masterPassword);
+			return true;
+		} catch (error) {
+			if (error instanceof PasskyApiError && error.code === "INVALID_PASSWORD") return false;
+			throw error;
+		}
+	}
+
+	/** Wipes the keys from memory. The session stays signed in until {@link PasskySession.signOut}. */
+	lock(): void {
+		if (this.keys) this.#wipe(this.keys);
+		this.keys = null;
+	}
+
+	/**
+	 * Derives the keys again after {@link PasskySession.lock}, without a request.
+	 *
+	 * @param masterPassword - The master password.
+	 * @returns `false` when the password is wrong.
+	 */
+	async unlock(masterPassword: string): Promise<boolean> {
+		const keys = await translated(deriveKeys(this.username, masterPassword, this.kdf));
+		if (!sameText(unlockCheck(keys.authenticationHash), this.check)) {
+			this.#wipe(keys);
+			return false;
+		}
+
+		this.keys = keys;
+		return true;
+	}
+
+	/**
+	 * Gets a new session token with the keys this session holds. Requests do this on their own when the token expires.
+	 *
+	 * @returns `null` when renewed, or a challenge when the account needs a second factor.
+	 */
+	async renew(): Promise<SecondFactorChallenge | null> {
+		if (!this.token) throw new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401);
+
+		const challenge = new SecondFactorChallenge(this.base, this.username, this.kdf, this.#key().authenticationHash, (token, account) => {
+			this.token = token;
+			this.details = account;
+			return this;
+		});
+
+		try {
+			await challenge.open({});
+			return null;
+		} catch (error) {
+			if (!challenge.accept(error)) throw error;
+			return challenge;
+		}
+	}
+
+	/**
+	 * Loads the account details again.
+	 *
+	 * @returns The fresh details.
+	 */
+	async refresh(): Promise<AccountDetails> {
+		const account = shape.account(await this.#request("GET", "account"));
+		if (account.username !== this.username) throw new PasskyApiError("INVALID_RESPONSE", "Server sent an invalid response.");
+
+		this.details = account;
+		return this.account;
+	}
+
+	/**
+	 * Downloads and decrypts the whole vault.
+	 *
+	 * @returns Decrypted items, ids of damaged items and the encrypted copy.
+	 */
+	async passwords(): Promise<Vault> {
+		const encrypted = shape.entries(await this.#request("GET", "passwords"));
+		const vault = await decryptEntries(encrypted, this.#key().vaultKey);
+
+		this.#shown.clear();
+		this.#remember(encrypted, vault);
+		return { ...vault, encrypted };
+	}
+
+	/**
+	 * Decrypts items saved earlier, for example an offline copy from {@link PasskySession.passwords}.
+	 *
+	 * @param entries - Encrypted items.
+	 * @returns The decrypted items and ids of damaged ones.
+	 */
+	async decrypt(entries: StoredEncryptedEntry[]): Promise<DecryptedVault> {
+		const vault = await decryptEntries(entries, this.#key().vaultKey);
+		this.#remember(entries, vault);
+		return vault;
+	}
+
+	/**
+	 * Downloads and decrypts one item.
+	 *
+	 * @param id - The item's id.
+	 * @returns The decrypted item.
+	 */
+	async password(id: number): Promise<StoredEntry> {
+		const row = shape.entry(await this.#request("GET", `passwords/${passwordId(id)}`));
+		const entry = await translated(decryptEntry(row, this.#key().vaultKey));
+
+		this.#shown.set(row.id, row);
+		return entry;
+	}
+
+	/**
+	 * Encrypts and saves a new item.
+	 *
+	 * @param entry - The item, for example from {@link emptyEntry}.
+	 * @returns The item with its new id.
+	 * @throws {PasskyApiError} When a field is invalid or the vault is full.
+	 */
+	async addPassword(entry: Entry): Promise<StoredEntry> {
+		const sealed = await translated(encryptEntry(entry, this.#key().vaultKey));
+		const { id } = shape.entry(await this.#request("POST", "passwords", { body: sealed }));
+
+		this.#shown.set(id, { ...sealed, id });
+		return { ...entry, id };
+	}
+
+	/**
+	 * Encrypts and replaces every field of an item.
+	 *
+	 * @param id - The item's id.
+	 * @param entry - The new content.
+	 * @returns The saved item.
+	 */
+	async updatePassword(id: number, entry: Entry): Promise<StoredEntry> {
+		const sealed = await translated(encryptEntry(entry, this.#key().vaultKey));
+		await this.#request("PUT", `passwords/${passwordId(id)}`, { body: sealed });
+
+		this.#shown.set(id, { ...sealed, id });
+		return { ...entry, id };
+	}
+
+	/**
+	 * Changes some fields of several items in one request. Each change is bound to the item as this session last
+	 * loaded it, so a server can not move the new values into another item.
+	 *
+	 * @param changes - The id and changed fields of each item.
+	 *
+	 * @example
+	 * ```ts
+	 * import { Passky } from "@rabbit-company/passky-api";
+	 *
+	 * const { session } = await new Passky("https://eu.passky.org").signIn("ana.novak", "4d7f2a9c1e8b");
+	 * await session?.changePasswords([{ id: 12, folder: "Work" }, { id: 15, favorite: true }]);
+	 * ```
+	 */
+	async changePasswords(changes: EntryChange[]): Promise<void> {
+		if (changes.length === 0) return;
+
+		const key = this.#key().vaultKey;
+		const passwords: StoredEncryptedEntry[] = [];
+		const changed: Partial<EncryptedEntry>[] = [];
+
+		for (const { id, ...fields } of changes) {
+			passwordId(id);
+			const error = validateEntry(fields);
+			if (error !== null) await translated(Promise.reject(new PasskyError(error)));
+		}
+
+		for (const { id, ...fields } of changes) {
+			const current = await this.#current(id);
+			const sealed = await translated(encryptChanges(fields, key, current));
+
+			changed.push(sealed);
+			passwords.push({ ...current, ...sealed });
+		}
+
+		await this.#request("PATCH", "passwords", { body: { passwords: passwords.map(({ id }, index) => ({ id, ...changed[index] })) } });
+		for (const row of passwords) this.#shown.set(row.id, row);
+	}
+
+	/**
+	 * Moves items to a folder.
+	 *
+	 * @param ids - Ids of the items.
+	 * @param folder - Folder name, or empty for no folder.
+	 */
+	movePasswords(ids: number[], folder: string): Promise<void> {
+		return this.changePasswords(ids.map((id) => ({ id, folder })));
+	}
+
+	/**
+	 * Marks an item as a favorite or not.
+	 *
+	 * @param id - The item's id.
+	 * @param favorite - Whether it is a favorite.
+	 */
+	setFavorite(id: number, favorite: boolean): Promise<void> {
+		return this.changePasswords([{ id, favorite }]);
+	}
+
+	/**
+	 * Deletes an item.
+	 *
+	 * @param id - The item's id.
+	 */
+	async deletePassword(id: number): Promise<void> {
+		await this.#request("DELETE", `passwords/${passwordId(id)}`);
+		this.#shown.delete(id);
+	}
+
+	/**
+	 * Encrypts and saves many items in one request, keeping their times when given.
+	 *
+	 * @param entries - The items to import.
+	 * @returns How many items the server saved.
+	 */
+	async importPasswords(entries: (Entry & EntryTimes)[]): Promise<number> {
+		const passwords = [];
+		for (const entry of entries) passwords.push({ ...(await translated(encryptEntry(entry, this.#key().vaultKey))), ...entryTimes(entry) });
+
+		const response = await this.#request("POST", "passwords/import", { body: { passwords } });
+		return Number(response?.imported ?? 0);
+	}
+
+	/**
+	 * Deletes every item in the vault.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 * @throws {PasskyApiError} With `INVALID_PASSWORD` when it is wrong.
+	 */
+	async deleteAllPasswords(masterPassword: string): Promise<void> {
+		await this.#request("DELETE", "passwords", { body: { password: await this.#confirm(masterPassword) } });
+		this.#shown.clear();
+	}
+
+	/**
+	 * Changes the master password. Every item is encrypted again with the new key and checked before anything is sent.
+	 * Other sessions are signed out.
+	 *
+	 * @param current - The current master password.
+	 * @param next - The new master password, at least 8 characters.
+	 * @param parameters - Key derivation settings. The defaults when left out. Weaker settings than the current ones are refused.
+	 * @throws {PasskyApiError} With `INVALID_PASSWORD` or `KDF_DOWNGRADE`.
+	 */
+	async changeMasterPassword(current: string, next: string, parameters?: Omit<KdfParameters, "salt">): Promise<void> {
+		const password = await this.#confirm(current);
+		if (!Validate.masterPassword(next)) throw invalidInput("newPassword", "Master password must be at least 8 characters long.");
+
+		const kdf = await translated(Promise.resolve().then(() => createKdf(parameters)));
+		if (isKdfDowngrade(this.kdf, kdf)) throw new PasskyApiError("KDF_DOWNGRADE", "The new settings are weaker than the ones this account uses.");
+
+		const keys = await translated(deriveKeys(this.username, next, kdf));
+		let token: string;
+		try {
+			const rows = shape.entries(await this.#request("GET", "passwords"));
+			const passwords = await translated(reencryptEntries(rows, this.#key().vaultKey, keys.vaultKey));
+			token = shape.session(
+				await this.#request("PUT", "account/master-password", { body: { password, newPassword: keys.authenticationHash, kdf, passwords } }),
+			).token;
+		} catch (error) {
+			this.#wipe(keys);
+			throw error;
+		}
+
+		this.token = token;
+		this.lock();
+		this.keys = keys;
+		this.check = unlockCheck(keys.authenticationHash);
+		this.details = { ...this.details, kdf };
+		this.#shown.clear();
+		await this.refresh();
+	}
+
+	/**
+	 * Keeps the master password but moves the account to new key derivation settings, and from a legacy key to
+	 * XChaCha20-Poly1305.
+	 *
+	 * @param masterPassword - The master password.
+	 * @param parameters - Key derivation settings. The defaults when left out.
+	 */
+	upgradeSecurity(masterPassword: string, parameters?: Omit<KdfParameters, "salt">): Promise<void> {
+		return this.changeMasterPassword(masterPassword, masterPassword, parameters);
+	}
+
+	/**
+	 * Redeems a premium license key.
+	 *
+	 * @param license - The 29 character license key.
+	 * @returns The account with its new premium end date.
+	 */
+	async redeemLicense(license: string): Promise<AccountDetails> {
+		if (!Validate.license(license)) throw invalidInput("license", "License key must be 29 characters long.");
+
+		this.details = shape.account(await this.#request("POST", "account/license", { body: { license } }));
+		return this.account;
+	}
+
+	/**
+	 * Starts adding an authenticator app. Show the URI as a QR code, then call {@link PasskySession.confirmTotp}.
+	 *
+	 * @returns The new secret and its `otpauth://` URI.
+	 */
+	async startTotp(): Promise<TotpSetup> {
+		const response = await this.#request("POST", "account/totp", { body: { password: this.#key().authenticationHash } });
+		if (typeof response?.secret !== "string" || typeof response?.uri !== "string")
+			throw new PasskyApiError("INVALID_RESPONSE", "Server sent an invalid response.");
+
+		return { secret: response.secret, uri: response.uri };
+	}
+
+	/**
+	 * Turns on the authenticator app with a code from it.
+	 *
+	 * @param code - The 6 digit code.
+	 * @returns Backup codes when this is the account's first second factor, otherwise `null`. Show them once.
+	 */
+	async confirmTotp(code: string): Promise<string[] | null> {
+		if (!/^\d{6}$/.test(code)) throw invalidInput("code", "Enter the 6 digit code from the authenticator app.");
+
+		const codes = shape.backupCodes(await this.#request("POST", "account/totp/confirm", { body: { code } }));
+		await this.refresh();
+		return codes;
+	}
+
+	/**
+	 * Turns off the authenticator app.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 */
+	async removeTotp(masterPassword: string): Promise<void> {
+		await this.#request("DELETE", "account/totp", { body: { password: await this.#confirm(masterPassword) } });
+		await this.refresh();
+	}
+
+	/**
+	 * Adds a YubiKey as a second factor.
+	 *
+	 * @param otp - A code from touching the YubiKey.
+	 * @returns Backup codes when this is the account's first second factor, otherwise `null`.
+	 */
+	async addYubiKey(otp: string): Promise<string[] | null> {
+		if (!Validate.yubiKey(otp)) throw invalidInput("otp", "Touch the YubiKey to enter its code.");
+
+		const codes = shape.backupCodes(await this.#request("POST", "account/yubikeys", { body: { password: this.#key().authenticationHash, otp } }));
+		await this.refresh();
+		return codes;
+	}
+
+	/**
+	 * Removes a YubiKey.
+	 *
+	 * @param id - The YubiKey id from {@link AccountDetails.secondFactor}.
+	 * @param masterPassword - The master password, to confirm.
+	 */
+	async removeYubiKey(id: string, masterPassword: string): Promise<void> {
+		await this.#request("DELETE", `account/yubikeys/${yubiKeyId(id)}`, { body: { password: await this.#confirm(masterPassword) } });
+		await this.refresh();
+	}
+
+	/**
+	 * Creates new backup codes. The old ones stop working.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 * @returns The new codes. Show them once.
+	 */
+	async replaceBackupCodes(masterPassword: string): Promise<string[]> {
+		const codes = shape.backupCodes(await this.#request("POST", "account/backup-codes", { body: { password: await this.#confirm(masterPassword) } }));
+		if (!codes) throw new PasskyApiError("INVALID_RESPONSE", "Server sent an invalid response.");
+
+		await this.refresh();
+		return codes;
+	}
+
+	/**
+	 * Lists the account's security keys.
+	 *
+	 * @returns The security keys.
+	 */
+	async securityKeys(): Promise<SecurityKey[]> {
+		const list = (await this.#request("GET", "account/security-keys"))?.securityKeys;
+		if (!Array.isArray(list)) throw new PasskyApiError("INVALID_RESPONSE", "Server sent an invalid response.");
+
+		return list.map(shape.securityKey);
+	}
+
+	/**
+	 * Registers a security key or passkey as a second factor.
+	 *
+	 * @param name - A name to recognize it, 1 to 64 characters.
+	 * @param create - Asks the browser to create the credential, for example `register` from `@rabbit-company/webauthn/browser`.
+	 * @returns The new key, and backup codes when this is the account's first second factor.
+	 */
+	async addSecurityKey(name: string, create: SecurityKeyCreator): Promise<{ securityKey: SecurityKey; backupCodes: string[] | null }> {
+		const label = name.trim();
+		if (label.length === 0 || label.length > 64) throw invalidInput("name", "Name must be 1 to 64 characters.");
+
+		const options = await this.#request("POST", "account/security-keys/options", { body: { password: this.#key().authenticationHash } });
+		const credential = await create(options);
+		const response = await this.#request("POST", "account/security-keys", { body: { name: label, credential } });
+
+		const result = { securityKey: shape.securityKey(response?.securityKey), backupCodes: shape.backupCodes(response) };
+		await this.refresh();
+		return result;
+	}
+
+	/**
+	 * Renames a security key.
+	 *
+	 * @param id - The key's id.
+	 * @param name - The new name, 1 to 64 characters.
+	 * @returns The renamed key.
+	 */
+	async renameSecurityKey(id: string, name: string): Promise<SecurityKey> {
+		const label = name.trim();
+		if (label.length === 0 || label.length > 64) throw invalidInput("name", "Name must be 1 to 64 characters.");
+
+		return shape.securityKey(await this.#request("PATCH", `account/security-keys/${securityKeyId(id)}`, { body: { name: label } }));
+	}
+
+	/**
+	 * Removes a security key.
+	 *
+	 * @param id - The key's id.
+	 * @param masterPassword - The master password, to confirm.
+	 */
+	async removeSecurityKey(id: string, masterPassword: string): Promise<void> {
+		await this.#request("DELETE", `account/security-keys/${securityKeyId(id)}`, { body: { password: await this.#confirm(masterPassword) } });
+		await this.refresh();
+	}
+
+	/**
+	 * Deletes the account and every item in it. This can not be undone.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 */
+	async deleteAccount(masterPassword: string): Promise<void> {
+		await this.#request("DELETE", "account", { body: { password: await this.#confirm(masterPassword) } });
+		this.#close();
+	}
+
+	/** Signs out this session and wipes its keys. */
+	async signOut(): Promise<void> {
+		const token = this.token;
+		this.#close();
+		if (token) await call(this.base, "DELETE", "sessions/current", { token });
+	}
+
+	/** Signs out every session of the account, this one included. */
+	async signOutEverywhere(): Promise<void> {
+		await this.#request("DELETE", "sessions");
+		this.#close();
+	}
+
+	async #current(id: number): Promise<StoredEncryptedEntry> {
+		if (!this.#shown.has(id)) await this.password(id);
+		return this.#shown.get(id)!;
+	}
+
+	#remember(rows: StoredEncryptedEntry[], vault: DecryptedVault): void {
+		const damaged = new Set(vault.damaged);
+		for (const row of rows) if (!damaged.has(row.id)) this.#shown.set(row.id, row);
+	}
+
+	#close(): void {
+		this.#shown.clear();
+		this.token = "";
+		this.lock();
+	}
+
+	#wipe(keys: AccountKeys): void {
+		if (keys.vaultKey.format === "xchacha20poly1305") keys.vaultKey.key.fill(0);
+	}
+}

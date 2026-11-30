@@ -1,1055 +1,402 @@
-import Errors, { Error } from "./errors";
-import type {
-	AccountAddYubiKeyResponse,
-	AccountEnable2FaResponse,
-	AccountImportPasswords,
-	AccountPasswordsResponse,
-	AccountRemoveYubiKeyResponse,
-	AccountTokenResponse,
-	AccountUpgradeResponse,
-	Password,
-	PasswordData,
-	ServerInfoResponse,
-	ServerReportResponse,
-	ServerStatsResponse,
-	StandardResponse,
-} from "./types";
-import Validate from "./validate";
-import Blake2b from "@rabbit-company/blake2b";
-import Argon2id from "@rabbit-company/argon2id";
-import XChaCha20 from "@rabbit-company/xchacha20";
+import { ErrorCode } from "./errors.ts";
+import { failure, isFailure, request, type Failure, type RawResponse, type Result } from "./http.ts";
+import { parseKdf } from "./kdf.ts";
+import type { ImportSummary, Login, Premium, ServerInfo, ServerReport, ServerStats, Session, TwoFactorSetup } from "./types.ts";
+import Validate from "./validate.ts";
+import { entryFields, optionalEntryFields, type EncryptedEntry, type StoredEncryptedEntry } from "./vault.ts";
+
+const success = { error: ErrorCode.SUCCESS as const, info: "Successful" };
 
 /**
- * Class for interacting with the Passky API.
+ * Client for the legacy Passky API (`?action=...`), spoken by every Passky Server version.
  *
- * This class provides functions for managing accounts, passwords, and settings
- * via HTTP requests to the Passky server.
+ * Every method validates its input first and resolves to a {@link Result}. Calls never throw for server errors.
+ * New code should use {@link Passky} and the REST API when the server supports it.
+ *
+ * @example
+ * ```ts
+ * import { ErrorCode, PasskyServer } from "@rabbit-company/passky-api";
+ *
+ * const server = new PasskyServer("https://eu.passky.org");
+ * const info = await server.getInfo();
+ * if (info.error === ErrorCode.SUCCESS) console.log(info.version);
+ * ```
  */
-class PasskyAPI {
-	server: string;
-	username: string;
-	password: string;
-	token: string | null = null;
-	authenticationHash: string | null = null;
-	encryptionHash: string | null = null;
-
+export class PasskyServer {
 	/**
-	 * Creates an instance of PasskyAPI.
+	 * Creates a client for one server.
 	 *
-	 * @constructor
-	 * @param {string} server - The URL of the server to connect to.
-	 * @param {string} username - The username for authentication.
-	 * @param {string} password - The master password for authentication.
+	 * @param url - The server address, for example `https://eu.passky.org`.
 	 */
-	constructor(server: string, username: string, password: string) {
-		this.server = server;
-		this.username = username;
-		this.password = password;
+	constructor(readonly url: string) {}
+
+	/** Reads public information about the server. */
+	async getInfo(): Promise<Result<ServerInfo>> {
+		const response = await request(this.url, "getInfo");
+		if (isFailure(response)) return response;
+
+		const info = {
+			version: response.version,
+			location: response.location,
+			users: response.users,
+			maxUsers: response.maxUsers,
+			passwords: response.passwords,
+			maxPasswords: response.maxPasswords,
+		};
+
+		if (typeof info.version !== "string" || typeof info.location !== "string") return failure(ErrorCode.INVALID_RESPONSE);
+		if (![info.users, info.maxUsers, info.passwords, info.maxPasswords].every(Number.isFinite)) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, ...(info as ServerInfo) };
+	}
+
+	/** Reads the server load, when the owner made it public. */
+	async getStats(): Promise<Result<ServerStats>> {
+		const response = await request(this.url, "getStats");
+		if (isFailure(response)) return response;
+
+		const stats = {
+			cpu: response.cpu,
+			cores: response.cores,
+			memoryUsed: response.memoryUsed,
+			memoryTotal: response.memoryTotal,
+			diskUsed: response.diskUsed,
+			diskTotal: response.diskTotal,
+		};
+
+		if (!Object.values(stats).every(Number.isFinite)) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, ...(stats as ServerStats) };
+	}
+
+	/** Reads the anonymous usage report, when the owner made it public. */
+	async getReport(): Promise<Result<ServerReport>> {
+		const response = await request(this.url, "getReport");
+		if (isFailure(response)) return response;
+
+		const results = response.results;
+		const valid =
+			Number.isFinite(response.activeUsers) &&
+			Array.isArray(results) &&
+			results.every((row) => row && typeof row.date === "string" && Number.isFinite(row.newcomers));
+
+		if (!valid) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, activeUsers: response.activeUsers as number, results: results as ServerReport["results"] };
 	}
 
 	/**
-	 * Generates an authentication hash for a given username and password.
+	 * Reads the key derivation parameters of an account before signing in.
 	 *
-	 * @static
-	 * @param {string} username - The username to generate the hash for.
-	 * @param {string} password - The password to generate the hash for.
-	 * @returns {Promise<string | null>} A promise resolving to the authentication hash, or null if an error occurs.
+	 * @param username - The account username.
+	 * @returns The `kdf` string (or `null` for the original derivation) and whether the server stores item types.
 	 */
-	static async generateAuthenticationHash(username: string, password: string): Promise<string | null> {
-		const authHash = Blake2b.hash(`passky2020-${password}-${username}`);
-		const authSalt = Blake2b.hash(`passky2020-${username}`);
+	async getKdf(username: string): Promise<Result<{ kdf: string | null; entryFields: boolean }>> {
+		if (!Validate.masterUsername(username)) return failure(ErrorCode.INVALID_USERNAME);
 
-		try {
-			return await Argon2id.hash(authHash, authSalt, 4, 16, 3, 64);
-		} catch {
-			return null;
+		const response = await request(this.url, "getKdf", { fields: { username } });
+		if (response.error === ErrorCode.INVALID_ACTION) return { ...success, kdf: null, entryFields: false };
+		if (isFailure(response)) return response;
+
+		const kdf = readKdf(response.kdf);
+		if (kdf === undefined) return failure(typeof response.kdf === "string" ? ErrorCode.UNSAFE_KDF : ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, kdf, entryFields: true };
+	}
+
+	/**
+	 * Creates an account.
+	 *
+	 * @param username - 6 to 30 letters, digits, dots or underscores.
+	 * @param authenticationHash - From {@link deriveKeys}.
+	 * @param email - Used only for username reminders.
+	 * @param kdf - From {@link createKdf}, or `null` for the original derivation.
+	 */
+	async createAccount(username: string, authenticationHash: string, email: string, kdf: string | null): Promise<Result> {
+		if (!Validate.masterUsername(username)) return failure(ErrorCode.INVALID_USERNAME);
+		if (!Validate.hash(authenticationHash)) return failure(ErrorCode.INVALID_PASSWORD_HASH);
+		if (!Validate.email(email)) return failure(ErrorCode.INVALID_EMAIL);
+		if (kdf !== null && !parseKdf(kdf)) return failure(ErrorCode.UNSAFE_KDF);
+
+		const fields: Record<string, string> = { email };
+		if (kdf !== null) fields.kdf = kdf;
+
+		return plain(await request(this.url, "createAccount", { credentials: { username, password: authenticationHash }, fields }));
+	}
+
+	/**
+	 * Signs in and loads the encrypted vault.
+	 *
+	 * @param username - The account username.
+	 * @param authenticationHash - From {@link deriveKeys}.
+	 * @param otp - Authenticator app code or YubiKey OTP, when the account uses one.
+	 */
+	async getToken(username: string, authenticationHash: string, otp = ""): Promise<Result<Login>> {
+		if (!Validate.masterUsername(username)) return failure(ErrorCode.INVALID_USERNAME);
+		if (!Validate.hash(authenticationHash)) return failure(ErrorCode.INVALID_PASSWORD_HASH);
+		if (!Validate.otp(otp)) return failure(ErrorCode.INVALID_OTP);
+
+		const response = await request(this.url, "getToken", { credentials: { username, password: authenticationHash }, fields: { otp } });
+		if (isFailure(response, ErrorCode.NO_SAVED_PASSWORDS)) return response;
+
+		const passwords = readEntries(response, "passwords");
+		const kdf = readKdf(response.kdf);
+		const yubiKeys = readYubiKeys(response.yubico);
+
+		if (typeof response.token !== "string" || !Validate.token(response.token)) return failure(ErrorCode.INVALID_RESPONSE);
+		if (!passwords || kdf === undefined || !yubiKeys || typeof response.auth !== "boolean" || !Number.isFinite(response.max_passwords)) {
+			return failure(ErrorCode.INVALID_RESPONSE);
 		}
-	}
 
-	/**
-	 * Generates and sets the authentication hash for the current instance.
-	 *
-	 * @returns {Promise<string | null>} A promise resolving to the generated authentication hash, or null if an error occurs.
-	 */
-	async generateAuthenticationHash(): Promise<string | null> {
-		this.authenticationHash = await PasskyAPI.generateAuthenticationHash(this.username, this.password);
-		return this.authenticationHash;
-	}
-
-	/**
-	 * Generates an encryption hash for a given username and password.
-	 *
-	 * @static
-	 * @param {string} username - The username to generate the hash for.
-	 * @param {string} password - The password to generate the hash for.
-	 * @returns {Promise<string | null>} A promise resolving to the encryption hash, or null if an error occurs.
-	 */
-	static async generateEncryptionHash(username: string, password: string): Promise<string | null> {
-		const encHash = Blake2b.hash(`${username}-${password}-passky2020`);
-		const encSalt = Blake2b.hash(`${username}-passky2020`);
-
-		try {
-			return await Argon2id.hash(encHash, encSalt, 4, 16, 3, 64);
-		} catch {
-			return null;
-		}
-	}
-
-	/**
-	 * Generates and sets the encryption hash for the current instance.
-	 *
-	 * @returns {Promise<string | null>} A promise resolving to the generated encryption hash, or null if an error occurs.
-	 */
-	async generateEncryptionHash(): Promise<string | null> {
-		this.encryptionHash = await PasskyAPI.generateEncryptionHash(this.username, this.password);
-		return this.encryptionHash;
-	}
-
-	/**
-	 * Encrypts a single plain-text password object using the provided encryption hash.
-	 *
-	 * @static
-	 * @param {Password} passwordData - The plain-text password object to be encrypted.
-	 * @param {string} encryptionHash - The encryption hash used to securely encrypt the password fields.
-	 * @returns {Password} The encrypted password object with all fields encrypted using the provided hash.
-	 */
-	static encryptPassword(passwordData: Password, encryptionHash: string): Password {
 		return {
-			id: passwordData.id,
-			website: XChaCha20.encrypt(passwordData.website, encryptionHash),
-			username: XChaCha20.encrypt(passwordData.username, encryptionHash),
-			password: XChaCha20.encrypt(passwordData.password, encryptionHash),
-			message: XChaCha20.encrypt(passwordData.message, encryptionHash),
+			...success,
+			token: response.token,
+			kdf,
+			twoFactor: response.auth,
+			yubiKeys,
+			maxPasswords: response.max_passwords as number,
+			premiumExpires: typeof response.premium_expires === "string" ? response.premium_expires : null,
+			passwords,
 		};
 	}
 
+	/** Loads the encrypted vault again. */
+	async getPasswords(session: Session): Promise<Result<{ passwords: StoredEncryptedEntry[] }>> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+
+		const response = await request(this.url, "getPasswords", { credentials: credentials(session) });
+		if (isFailure(response, ErrorCode.NO_SAVED_PASSWORDS)) return response;
+
+		const passwords = readEntries(response, "passwords");
+		if (!passwords) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, passwords };
+	}
+
+	/** Stores a new encrypted item from {@link encryptEntry}. */
+	async savePassword(session: Session, encrypted: EncryptedEntry): Promise<Result> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+
+		return plain(await request(this.url, "savePassword", { credentials: credentials(session), fields: serialize(encrypted) }));
+	}
+
+	/** Replaces a stored item with a new encrypted version. */
+	async editPassword(session: Session, encrypted: StoredEncryptedEntry): Promise<Result> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+		if (!Validate.passwordId(encrypted.id)) return failure(ErrorCode.PASSWORD_NOT_OWNED);
+
+		const fields = { password_id: String(encrypted.id), ...serialize(encrypted) };
+
+		return plain(await request(this.url, "editPassword", { credentials: credentials(session), fields }));
+	}
+
+	/** Deletes one item by id. */
+	async deletePassword(session: Session, id: number): Promise<Result> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+		if (!Validate.passwordId(id)) return failure(ErrorCode.PASSWORD_NOT_OWNED);
+
+		return plain(await request(this.url, "deletePassword", { credentials: credentials(session), fields: { password_id: String(id) } }));
+	}
+
+	/** Deletes every item of the account. */
+	async deletePasswords(session: Session): Promise<Result> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+
+		return plain(await request(this.url, "deletePasswords", { credentials: credentials(session) }));
+	}
+
+	/** Stores many encrypted items at once. */
+	async importPasswords(session: Session, encrypted: EncryptedEntry[]): Promise<Result<ImportSummary>> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+
+		const response = await request(this.url, "importPasswords", { credentials: credentials(session), json: encrypted.map(serialize) });
+		if (isFailure(response)) return response;
+
+		if (!Number.isInteger(response.import_success) || !Number.isInteger(response.import_error)) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, imported: response.import_success as number, failed: response.import_error as number };
+	}
+
+	/** Deletes the account and all of its items. */
+	async deleteAccount(session: Session): Promise<Result> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+
+		return plain(await request(this.url, "deleteAccount", { credentials: credentials(session) }));
+	}
+
+	/** Starts an authenticator app setup and returns its secret and backup codes. */
+	async enableTwoFactor(session: Session): Promise<Result<TwoFactorSetup>> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+
+		const response = await request(this.url, "enable2fa", { credentials: credentials(session) });
+		if (isFailure(response)) return response;
+
+		const backupCodes = readBackupCodes(response.codes);
+		if (typeof response.secret !== "string" || typeof response.qrcode !== "string" || !backupCodes) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, secret: response.secret, uri: response.qrcode, backupCodes };
+	}
+
+	/** Removes the authenticator app. */
+	async disableTwoFactor(session: Session): Promise<Result> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+
+		return plain(await request(this.url, "disable2fa", { credentials: credentials(session) }));
+	}
+
+	/** Links a YubiKey with one of its OTP codes. */
+	async addYubiKey(session: Session, otp: string): Promise<Result<{ yubiKeys: string[]; backupCodes: string[] }>> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+		if (!Validate.yubiKey(otp)) return failure(ErrorCode.INVALID_YUBIKEY_OTP);
+
+		const response = await request(this.url, "addYubiKey", { credentials: credentials(session), fields: { id: otp } });
+		if (isFailure(response)) return response;
+
+		const yubiKeys = readYubiKeys(response.yubico);
+		const backupCodes = readBackupCodes(response.codes);
+		if (!yubiKeys || !backupCodes) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, yubiKeys, backupCodes };
+	}
+
+	/** Unlinks a YubiKey with one of its OTP codes. */
+	async removeYubiKey(session: Session, otp: string): Promise<Result<{ yubiKeys: string[] }>> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+		if (!Validate.yubiKey(otp)) return failure(ErrorCode.INVALID_YUBIKEY_OTP);
+
+		const response = await request(this.url, "removeYubiKey", { credentials: credentials(session), fields: { id: otp } });
+		if (isFailure(response)) return response;
+
+		const yubiKeys = readYubiKeys(response.yubico);
+		if (!yubiKeys) return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, yubiKeys };
+	}
+
+	/** Emails the usernames registered with an address, when the server sends mail. */
+	async forgotUsername(email: string): Promise<Result> {
+		if (!Validate.email(email)) return failure(ErrorCode.INVALID_EMAIL);
+
+		return plain(await request(this.url, "forgotUsername", { fields: { email } }));
+	}
+
+	/** Redeems a premium license key. */
+	async upgradeAccount(session: Session, license: string): Promise<Result<Premium>> {
+		if (!isSessionValid(session)) return failure(ErrorCode.INVALID_TOKEN);
+		if (!Validate.license(license)) return failure(ErrorCode.INVALID_LICENSE);
+
+		const response = await request(this.url, "upgradeAccount", { credentials: credentials(session), fields: { license } });
+		if (isFailure(response)) return response;
+
+		if (!Number.isFinite(response.max_passwords) || typeof response.premium_expires !== "string") return failure(ErrorCode.INVALID_RESPONSE);
+
+		return { ...success, maxPasswords: response.max_passwords as number, premiumExpires: response.premium_expires };
+	}
+
 	/**
-	 * Encrypts a single plain-text password object using the class's encryption hash.
-	 * Returns `null` if the encryption hash is not set.
+	 * Changes the master password and stores every item re-encrypted with the new key in one step.
 	 *
-	 * @param {Password} passwordData - The plain-text password object to be encrypted.
-	 * @returns {Password | null} The encrypted password object with all fields encrypted using the class's encryption hash,
-	 * or `null` if the encryption hash is not available.
+	 * @param username - The account username.
+	 * @param authenticationHash - Derived from the current master password.
+	 * @param otp - Second factor code, when the account uses one.
+	 * @param newAuthenticationHash - Derived from the new master password.
+	 * @param kdf - The new key derivation parameters.
+	 * @param encrypted - Every item re-encrypted with {@link reencryptEntries}. The server refuses a partial vault.
 	 */
-	encryptPassword(passwordData: Password): Password | null {
-		if (!this.encryptionHash) return null;
-		return PasskyAPI.encryptPassword(passwordData, this.encryptionHash);
-	}
-
-	/**
-	 * Encrypts an array of plain-text password objects using the provided encryption hash.
-	 *
-	 * @static
-	 * @param {Password[]} passwords - An array of plain-text password objects to be encrypted.
-	 * @param {string} encryptionHash - The encryption hash used to securely encrypt the password fields.
-	 * @returns {Password[]} An array of encrypted password objects, where all fields are encrypted using the provided hash.
-	 */
-	static encryptPasswords(passwords: Password[], encryptionHash: string): Password[] {
-		const encryptedPasswords: Password[] = [];
-
-		passwords.forEach((passwordData) => {
-			encryptedPasswords.push({
-				id: passwordData.id,
-				website: XChaCha20.encrypt(passwordData.website, encryptionHash),
-				username: XChaCha20.encrypt(passwordData.username, encryptionHash),
-				password: XChaCha20.encrypt(passwordData.password, encryptionHash),
-				message: XChaCha20.encrypt(passwordData.message, encryptionHash),
-			});
-		});
-
-		return encryptedPasswords;
-	}
-
-	/**
-	 * Encrypts an array of plain-text password objects using the class's encryption hash.
-	 * Returns `null` if the encryption hash is not set.
-	 *
-	 * @param {Password[]} passwords - An array of plain-text password objects to be encrypted.
-	 * @returns {Password[] | null} An array of encrypted password objects with all fields encrypted
-	 * using the class's encryption hash, or `null` if the encryption hash is not available.
-	 */
-	encryptPasswords(passwords: Password[]): Password[] | null {
-		if (!this.encryptionHash) return null;
-		return PasskyAPI.encryptPasswords(passwords, this.encryptionHash);
-	}
-
-	/**
-	 * Decrypts a single encrypted password object using the provided encryption hash.
-	 *
-	 * @static
-	 * @param {Password} passwordData - The encrypted password object.
-	 * @param {string} encryptionHash - The encryption hash used to decrypt the password fields.
-	 * @returns {Password} The decrypted password object.
-	 */
-	static decryptPassword(passwordData: Password, encryptionHash: string): Password {
-		return {
-			id: passwordData.id,
-			website: XChaCha20.decrypt(passwordData.website, encryptionHash),
-			username: XChaCha20.decrypt(passwordData.username, encryptionHash),
-			password: XChaCha20.decrypt(passwordData.password, encryptionHash),
-			message: XChaCha20.decrypt(passwordData.message, encryptionHash),
-		};
-	}
-
-	/**
-	 * Decrypts a single encrypted password object using the class's encryption hash.
-	 * Returns `null` if the encryption hash is not set.
-	 *
-	 * @param {Password} passwordData - The encrypted password object to decrypt.
-	 * @returns {Password | null} The decrypted password object, or `null` if the encryption hash is not available.
-	 */
-	decryptPassword(passwordData: Password): Password | null {
-		if (!this.encryptionHash) return null;
-		return PasskyAPI.decryptPassword(passwordData, this.encryptionHash);
-	}
-
-	/**
-	 * Decrypts an array of encrypted passwords using the provided encryption hash.
-	 *
-	 * @static
-	 * @param {Password[]} passwords - The array of encrypted password objects.
-	 * @param {string} encryptionHash - The encryption hash used to decrypt the password fields.
-	 * @returns {Password[]} The array of decrypted password objects.
-	 */
-	static decryptPasswords(passwords: Password[], encryptionHash: string): Password[] {
-		const decryptedPasswords: Password[] = [];
-
-		passwords.forEach((passwordData) => {
-			decryptedPasswords.push({
-				id: passwordData.id,
-				website: XChaCha20.decrypt(passwordData.website, encryptionHash),
-				username: XChaCha20.decrypt(passwordData.username, encryptionHash),
-				password: XChaCha20.decrypt(passwordData.password, encryptionHash),
-				message: XChaCha20.decrypt(passwordData.message, encryptionHash),
-			});
-		});
-
-		return decryptedPasswords;
-	}
-
-	/**
-	 * Decrypts an array of encrypted password objects using the class's encryption hash.
-	 * Returns `null` if the encryption hash is not set.
-	 *
-	 * @param {Password[]} passwords - The array of encrypted password objects to decrypt.
-	 * @returns {Password[] | null} The array of decrypted password objects, or `null` if the encryption hash is not available.
-	 */
-	decryptPasswords(passwords: Password[]): Password[] | null {
-		if (!this.encryptionHash) return null;
-		return PasskyAPI.decryptPasswords(passwords, this.encryptionHash);
-	}
-
-	/**
-	 * Fetches server information from the specified server URL.
-	 *
-	 * @static
-	 * @param {string} server - The server URL to fetch the information from.
-	 * @returns {Promise<ServerInfoResponse>} A promise resolving to the server information response.
-	 */
-	static async getInfo(server: string): Promise<ServerInfoResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-
-		try {
-			const result = await fetch(server + "?action=getInfo");
-
-			const response: ServerInfoResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Fetches server statistics from the specified server URL.
-	 *
-	 * @static
-	 * @param {string} server - The server URL to fetch the statistics from.
-	 * @returns {Promise<ServerStatsResponse>} A promise resolving to the server statistics response.
-	 */
-	static async getStats(server: string): Promise<ServerStatsResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-
-		try {
-			const result = await fetch(server + "?action=getStats");
-
-			const response: ServerStatsResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Fetches a server activity report from the specified server URL.
-	 *
-	 * @static
-	 * @param {string} server - The server URL to fetch the report from.
-	 * @returns {Promise<ServerReportResponse>} A promise resolving to the server activity report response.
-	 */
-	static async getReport(server: string): Promise<ServerReportResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-
-		try {
-			const result = await fetch(server + "?action=getReport");
-
-			const response: ServerReportResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Creates a new account on the specified server.
-	 *
-	 * @static
-	 * @param {string} server - The server URL where the account should be created.
-	 * @param {string} username - The username for the new account.
-	 * @param {string} authenticationHash - The hash generated for authentication.
-	 * @param {string} email - The email address for the new account.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response of the account creation operation.
-	 */
-	static async createAccount(server: string, username: string, authenticationHash: string, email: string): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.email(email)) return Errors.getJson(Error.INVALID_EMAIL);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.hash(authenticationHash)) return Errors.getJson(Error.INVALID_HASH);
-
-		try {
-			const data = new FormData();
-			data.append("email", email);
-
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + authenticationHash));
-
-			const result = await fetch(server + "?action=createAccount", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Creates a new account using the current instance's details.
-	 *
-	 * @param {string} email - The email address for the new account.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response of the account creation operation.
-	 */
-	async createAccount(email: string): Promise<StandardResponse> {
-		if (!this.authenticationHash) return Errors.getJson(Error.INVALID_HASH);
-		return await PasskyAPI.createAccount(this.server, this.username, this.authenticationHash, email);
-	}
-
-	/**
-	 * Fetches an authentication token from the specified server.
-	 *
-	 * @static
-	 * @param {string} server - The server URL to fetch the token from.
-	 * @param {string} username - The username for authentication.
-	 * @param {string} authenticationHash - The hash generated for authentication.
-	 * @param {string} [otp=""] - An optional one-time password (OTP) for 2FA.
-	 * @returns {Promise<AccountTokenResponse>} A promise resolving to the token response.
-	 */
-	static async getToken(server: string, username: string, authenticationHash: string, otp: string = ""): Promise<AccountTokenResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME);
-		if (!Validate.hash(authenticationHash)) return Errors.getJson(Error.INVALID_HASH);
-		if (!Validate.otp(otp)) return Errors.getJson(Error.INVALID_OTP);
-
-		try {
-			const data = new FormData();
-			data.append("otp", otp);
-
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + authenticationHash));
-
-			const result = await fetch(server + "?action=getToken", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: AccountTokenResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Fetches and sets an authentication token using the current instance's details.
-	 *
-	 * @param {string} [otp=""] - An optional one-time password (OTP) for 2FA.
-	 * @returns {Promise<AccountTokenResponse>} A promise resolving to the token response.
-	 */
-	async getToken(otp: string = ""): Promise<AccountTokenResponse> {
-		if (!this.authenticationHash) return Errors.getJson(Error.INVALID_HASH);
-		const res = await PasskyAPI.getToken(this.server, this.username, this.authenticationHash, otp);
-		if (res.error === Error.SUCCESS || res.error === Error.NO_SAVED_PASSWORDS) this.token = res.token;
-		return res;
-	}
-
-	/**
-	 * Fetches the user's passwords from the server.
-	 *
-	 * @static
-	 * @param {string} server - The URL of the server.
-	 * @param {string} username - The username for authentication.
-	 * @param {string} token - The authentication token.
-	 * @returns {Promise<AccountPasswordsResponse>} A promise resolving to the response containing the passwords.
-	 */
-	static async getPasswords(server: string, username: string, token: string): Promise<AccountPasswordsResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const result = await fetch(server + "?action=getPasswords", {
-				method: "POST",
-				headers: headers,
-			});
-
-			const response: AccountPasswordsResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Fetches the user's passwords using the instance's server, username, and token.
-	 *
-	 * @returns {Promise<AccountPasswordsResponse>} A promise resolving to the response containing the passwords.
-	 */
-	async getPasswords(): Promise<AccountPasswordsResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.getPasswords(this.server, this.username, this.token);
-	}
-
-	/**
-	 * Saves a new password to the server.
-	 *
-	 * @static
-	 * @param {string} server - The URL of the server.
-	 * @param {string} username - The username for authentication.
-	 * @param {string} token - The authentication token.
-	 * @param {string} encryptionHash - The hash used for encrypting password data.
-	 * @param {PasswordData} passwordData - The password data to save.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	static async savePassword(server: string, username: string, token: string, encryptionHash: string, passwordData: PasswordData): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!Validate.hash(encryptionHash)) return Errors.getJson(Error.INVALID_HASH);
-
-		if (!Validate.website(passwordData.website)) return Errors.getJson(Error.WEBSITE_TOO_LONG);
-		if (!Validate.username(passwordData.username)) return Errors.getJson(Error.USERNAME_TOO_LONG);
-		if (!Validate.password(passwordData.password)) return Errors.getJson(Error.PASSWORD_TOO_LONG);
-		if (!Validate.message(passwordData.message)) return Errors.getJson(Error.MESSAGE_TOO_LONG);
-
-		passwordData.website = XChaCha20.encrypt(passwordData.website, encryptionHash);
-		passwordData.username = XChaCha20.encrypt(passwordData.username, encryptionHash);
-		passwordData.password = XChaCha20.encrypt(passwordData.password, encryptionHash);
-		passwordData.message = XChaCha20.encrypt(passwordData.message, encryptionHash);
-
-		if (passwordData.website.length > 255) return Errors.getJson(Error.WEBSITE_TOO_LONG);
-		if (passwordData.username.length > 255) return Errors.getJson(Error.USERNAME_TOO_LONG);
-		if (passwordData.password.length > 255) return Errors.getJson(Error.PASSWORD_TOO_LONG);
-		if (passwordData.message.length > 10000) return Errors.getJson(Error.MESSAGE_TOO_LONG);
-
-		try {
-			const data = new FormData();
-			data.append("website", passwordData.website);
-			data.append("username", passwordData.username);
-			data.append("password", passwordData.password);
-			data.append("message", passwordData.message);
-
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const result = await fetch(server + "?action=savePassword", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Saves a new password using the instance's server, username, token, and encryption hash.
-	 *
-	 * @param {PasswordData} passwordData - The password data to save.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	async savePassword(passwordData: PasswordData): Promise<StandardResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!this.encryptionHash) return Errors.getJson(Error.INVALID_HASH);
-		return await PasskyAPI.savePassword(this.server, this.username, this.token, this.encryptionHash, passwordData);
-	}
-
-	/**
-	 * Edits an existing password on the server.
-	 *
-	 * @static
-	 * @param {string} server - The URL of the server.
-	 * @param {string} username - The username for authentication.
-	 * @param {string} token - The authentication token.
-	 * @param {string} encryptionHash - The hash used for encrypting password data.
-	 * @param {Password} passwordData - The updated password data.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	static async editPassword(server: string, username: string, token: string, encryptionHash: string, passwordData: Password): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!Validate.hash(encryptionHash)) return Errors.getJson(Error.INVALID_HASH);
-
-		if (!Validate.positiveInteger(passwordData.id)) return Errors.getJson(Error.PASSWORD_NOT_OWNED_BY_USER);
-		if (!Validate.website(passwordData.website)) return Errors.getJson(Error.WEBSITE_TOO_LONG);
-		if (!Validate.username(passwordData.username)) return Errors.getJson(Error.USERNAME_TOO_LONG);
-		if (!Validate.password(passwordData.password)) return Errors.getJson(Error.PASSWORD_TOO_LONG);
-		if (!Validate.message(passwordData.message)) return Errors.getJson(Error.MESSAGE_TOO_LONG);
-
-		passwordData.website = XChaCha20.encrypt(passwordData.website, encryptionHash);
-		passwordData.username = XChaCha20.encrypt(passwordData.username, encryptionHash);
-		passwordData.password = XChaCha20.encrypt(passwordData.password, encryptionHash);
-		passwordData.message = XChaCha20.encrypt(passwordData.message, encryptionHash);
-
-		if (passwordData.website.length > 255) return Errors.getJson(Error.WEBSITE_TOO_LONG);
-		if (passwordData.username.length > 255) return Errors.getJson(Error.USERNAME_TOO_LONG);
-		if (passwordData.password.length > 255) return Errors.getJson(Error.PASSWORD_TOO_LONG);
-		if (passwordData.message.length > 10000) return Errors.getJson(Error.MESSAGE_TOO_LONG);
-
-		try {
-			const data = new FormData();
-			data.append("password_id", passwordData.id.toString());
-			data.append("website", passwordData.website);
-			data.append("username", passwordData.username);
-			data.append("password", passwordData.password);
-			data.append("message", passwordData.message);
-
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const result = await fetch(server + "?action=editPassword", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Edits an existing password using the instance's server, username, token, and encryption hash.
-	 *
-	 * @param {Password} passwordData - The updated password data.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	async editPassword(passwordData: Password): Promise<StandardResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!this.encryptionHash) return Errors.getJson(Error.INVALID_HASH);
-		return await PasskyAPI.editPassword(this.server, this.username, this.token, this.encryptionHash, passwordData);
-	}
-
-	/**
-	 * Deletes a specific password from the server.
-	 *
-	 * @static
-	 * @param {string} server - The URL of the server.
-	 * @param {string} username - The username for authentication.
-	 * @param {string} token - The authentication token.
-	 * @param {string | number} passwordID - The ID of the password to delete.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	static async deletePassword(server: string, username: string, token: string, passwordID: string | number): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!Validate.positiveInteger(passwordID)) return Errors.getJson(Error.PASSWORD_NOT_OWNED_BY_USER);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const data = new FormData();
-			data.append("password_id", passwordID.toString());
-
-			const result = await fetch(server + "?action=deletePassword", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Deletes a specific password using the instance's server, username, and token.
-	 *
-	 * @param {string | number} passwordID - The ID of the password to delete.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	async deletePassword(passwordID: string | number): Promise<StandardResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.deletePassword(this.server, this.username, this.token, passwordID);
-	}
-
-	/**
-	 * Deletes all passwords for the user on the server.
-	 *
-	 * @static
-	 * @param {string} server - The URL of the server.
-	 * @param {string} username - The username for authentication.
-	 * @param {string} token - The authentication token.
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	static async deletePasswords(server: string, username: string, token: string): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const result = await fetch(server + "?action=deletePasswords", {
-				method: "POST",
-				headers: headers,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Deletes all passwords for the user using the instance's server, username, and token.
-	 *
-	 * @returns {Promise<StandardResponse>} A promise resolving to the response status.
-	 */
-	async deletePasswords(): Promise<StandardResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.deletePasswords(this.server, this.username, this.token);
-	}
-
-	/**
-	 * Deletes the user's account from the server.
-	 * @param {string} server - The server URL.
-	 * @param {string} username - The user's username.
-	 * @param {string} token - The user's authentication token.
-	 * @returns {Promise<StandardResponse>} - A promise resolving to the server's response.
-	 */
-	static async deleteAccount(server: string, username: string, token: string): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const result = await fetch(server + "?action=deleteAccount", {
-				method: "POST",
-				headers: headers,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Deletes the current user's account.
-	 * @returns {Promise<StandardResponse>} - A promise resolving to the server's response.
-	 */
-	async deleteAccount(): Promise<StandardResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.deleteAccount(this.server, this.username, this.token);
-	}
-
-	/**
-	 * Enables two-factor authentication for the user's account.
-	 * @param {string} server - The server URL.
-	 * @param {string} username - The user's username.
-	 * @param {string} token - The user's authentication token.
-	 * @returns {Promise<AccountEnable2FaResponse>} - A promise resolving to the server's response.
-	 */
-	static async enable2FA(server: string, username: string, token: string): Promise<AccountEnable2FaResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const result = await fetch(server + "?action=enable2fa", {
-				method: "POST",
-				headers: headers,
-			});
-
-			const response: AccountEnable2FaResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Enables two-factor authentication for the current user.
-	 * @returns {Promise<AccountEnable2FaResponse>} - A promise resolving to the server's response.
-	 */
-	async enable2FA(): Promise<AccountEnable2FaResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.enable2FA(this.server, this.username, this.token);
-	}
-
-	/**
-	 * Disables two-factor authentication for the user's account.
-	 * @param {string} server - The server URL.
-	 * @param {string} username - The user's username.
-	 * @param {string} token - The user's authentication token.
-	 * @returns {Promise<StandardResponse>} - A promise resolving to the server's response.
-	 */
-	static async disable2FA(server: string, username: string, token: string): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const result = await fetch(server + "?action=disable2fa", {
-				method: "POST",
-				headers: headers,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Disables two-factor authentication for the current user.
-	 * @returns {Promise<StandardResponse>} - A promise resolving to the server's response.
-	 */
-	async disable2FA(): Promise<StandardResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.disable2FA(this.server, this.username, this.token);
-	}
-
-	/**
-	 * Adds a YubiKey to the user's account.
-	 * @param {string} server - The server URL.
-	 * @param {string} username - The user's username.
-	 * @param {string} token - The user's authentication token.
-	 * @param {string} yubiKeyOTP - The one-time password generated by the YubiKey.
-	 * @returns {Promise<AccountAddYubiKeyResponse>} - A promise resolving to the server's response.
-	 */
-	static async addYubiKey(server: string, username: string, token: string, yubiKeyOTP: string): Promise<AccountAddYubiKeyResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!Validate.yubiKey(yubiKeyOTP)) return Errors.getJson(Error.INVALID_YUBIKEY_OTP);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const data = new FormData();
-			data.append("id", yubiKeyOTP);
-
-			const result = await fetch(server + "?action=addYubiKey", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: AccountAddYubiKeyResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Adds a YubiKey to the current user's account.
-	 * @param {string} yubiKeyOTP - The one-time password generated by the YubiKey.
-	 * @returns {Promise<AccountAddYubiKeyResponse>} - A promise resolving to the server's response.
-	 */
-	async addYubiKey(yubiKeyOTP: string): Promise<AccountAddYubiKeyResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.addYubiKey(this.server, this.username, this.token, yubiKeyOTP);
-	}
-
-	/**
-	 * Removes a YubiKey from the user's account.
-	 * @param {string} server - The server URL.
-	 * @param {string} username - The user's username.
-	 * @param {string} token - The user's authentication token.
-	 * @param {string} yubiKeyOTP - The YubiKey OTP to remove.
-	 * @returns {Promise<AccountRemoveYubiKeyResponse>} The response from the server.
-	 */
-	static async removeYubiKey(server: string, username: string, token: string, yubiKeyOTP: string): Promise<AccountRemoveYubiKeyResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!Validate.yubiKey(yubiKeyOTP)) return Errors.getJson(Error.INVALID_YUBIKEY_OTP);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const data = new FormData();
-			data.append("id", yubiKeyOTP);
-
-			const result = await fetch(server + "?action=removeYubiKey", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: AccountRemoveYubiKeyResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Removes a YubiKey from the current account.
-	 * @param {string} yubiKeyOTP - The YubiKey OTP to remove.
-	 * @returns {Promise<AccountRemoveYubiKeyResponse>} The response from the server.
-	 */
-	async removeYubiKey(yubiKeyOTP: string): Promise<AccountRemoveYubiKeyResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.removeYubiKey(this.server, this.username, this.token, yubiKeyOTP);
-	}
-
-	/**
-	 * Sends the username associated with a provided email.
-	 * @param {string} server - The server URL.
-	 * @param {string} email - The user's email address.
-	 * @returns {Promise<StandardResponse>} The response from the server.
-	 */
-	static async forgotUsername(server: string, email: string): Promise<StandardResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.email(email)) return Errors.getJson(Error.INVALID_EMAIL);
-
-		try {
-			const data = new FormData();
-			data.append("email", email);
-
-			const result = await fetch(server + "?action=forgotUsername", {
-				method: "POST",
-				body: data,
-			});
-
-			const response: StandardResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Upgrades the user's account using a license key.
-	 * @param {string} server - The server URL.
-	 * @param {string} username - The user's username.
-	 * @param {string} token - The user's authentication token.
-	 * @param {string} license - The license key for upgrading the account.
-	 * @returns {Promise<AccountUpgradeResponse>} The response from the server.
-	 */
-	static async upgradeAccount(server: string, username: string, token: string, license: string): Promise<AccountUpgradeResponse> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!Validate.license(license)) return Errors.getJson(Error.INVALID_LICENSE_KEY);
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-
-			const data = new FormData();
-			data.append("license", license);
-
-			const result = await fetch(server + "?action=upgradeAccount", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: AccountUpgradeResponse = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Upgrades the current account using a license key.
-	 * @param {string} license - The license key for upgrading the account.
-	 * @returns {Promise<AccountUpgradeResponse>} The response from the server.
-	 */
-	async upgradeAccount(license: string): Promise<AccountUpgradeResponse> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		return await PasskyAPI.upgradeAccount(this.server, this.username, this.token, license);
-	}
-
-	/**
-	 * Imports a list of passwords to the user's account.
-	 * @param {string} server - The server URL.
-	 * @param {string} username - The user's username.
-	 * @param {string} token - The user's authentication token.
-	 * @param {string} encryptionHash - The encryption hash for securing the passwords.
-	 * @param {PasswordData[]} passwords - The list of passwords to import.
-	 * @returns {Promise<AccountImportPasswords>} The response from the server.
-	 */
-	static async importPasswords(
-		server: string,
+	async changeMasterPassword(
 		username: string,
-		token: string,
-		encryptionHash: string,
-		passwords: PasswordData[]
-	): Promise<AccountImportPasswords> {
-		if (!Validate.url(server)) return Errors.getJson(Error.SERVER_UNREACHABLE);
-		if (!Validate.masterUsername(username)) return Errors.getJson(Error.INVALID_USERNAME_FORMAT);
-		if (!Validate.token(token)) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!Validate.hash(encryptionHash)) return Errors.getJson(Error.INVALID_HASH);
+		authenticationHash: string,
+		otp: string,
+		newAuthenticationHash: string,
+		kdf: string,
+		encrypted: StoredEncryptedEntry[],
+	): Promise<Result> {
+		if (!Validate.masterUsername(username)) return failure(ErrorCode.INVALID_USERNAME);
+		if (!Validate.hash(authenticationHash) || !Validate.hash(newAuthenticationHash)) return failure(ErrorCode.INVALID_PASSWORD_HASH);
+		if (!Validate.otp(otp)) return failure(ErrorCode.INVALID_OTP);
+		if (!parseKdf(kdf)) return failure(ErrorCode.UNSAFE_KDF);
+		if (!encrypted.every((entry) => Validate.passwordId(entry.id))) return failure(ErrorCode.PASSWORD_NOT_OWNED);
 
-		passwords.forEach((passwordData) => {
-			passwordData.website = XChaCha20.encrypt(passwordData.website, encryptionHash);
-			passwordData.username = XChaCha20.encrypt(passwordData.username, encryptionHash);
-			passwordData.password = XChaCha20.encrypt(passwordData.password, encryptionHash);
-			passwordData.message = XChaCha20.encrypt(passwordData.message, encryptionHash);
+		const passwords = JSON.stringify(encrypted.map((entry) => ({ id: entry.id, ...serialize(entry) })));
+		const response = await request(this.url, "changeMasterPassword", {
+			credentials: { username, password: authenticationHash },
+			fields: { otp, new_password: newAuthenticationHash, kdf, passwords },
 		});
 
-		const importPasswords: PasswordData[] = [];
+		if (response.error === ErrorCode.INVALID_ACTION) return failure(ErrorCode.UNSUPPORTED_SERVER);
 
-		passwords.forEach((passwordData) => {
-			if (passwordData.website.length > 255) return;
-			if (passwordData.username.length > 255) return;
-			if (passwordData.password.length > 255) return;
-			if (passwordData.message.length > 10000) return;
-
-			importPasswords.push(passwordData);
-		});
-
-		if (importPasswords.length === 0) return { error: 0, info: "success", import_success: 0, import_error: passwords.length };
-
-		try {
-			const headers = new Headers();
-			headers.append("Authorization", "Basic " + btoa(username + ":" + token));
-			headers.append("Content-Type", "application/json");
-
-			const data = JSON.stringify(importPasswords);
-
-			const result = await fetch(server + "?action=importPasswords", {
-				method: "POST",
-				headers: headers,
-				body: data,
-			});
-
-			const response: AccountImportPasswords = await result.json();
-			if (Validate.response(response)) return response;
-
-			return Errors.getJson(Error.UNKNOWN_ERROR);
-		} catch (err) {
-			return Errors.getJson(err instanceof SyntaxError ? Error.INVALID_RESPONSE_FORMAT : Error.SERVER_UNREACHABLE);
-		}
-	}
-
-	/**
-	 * Imports a list of passwords to the current account.
-	 * @param {PasswordData[]} passwords - The list of passwords to import.
-	 * @returns {Promise<AccountImportPasswords>} The response from the server.
-	 */
-	async importPasswords(passwords: PasswordData[]): Promise<AccountImportPasswords> {
-		if (!this.token) return Errors.getJson(Error.INVALID_OR_EXPIRED_TOKEN);
-		if (!this.encryptionHash) return Errors.getJson(Error.INVALID_HASH);
-		return await PasskyAPI.importPasswords(this.server, this.username, this.token, this.encryptionHash, passwords);
+		return plain(response);
 	}
 }
 
-export type {
-	AccountAddYubiKeyResponse,
-	AccountEnable2FaResponse,
-	AccountImportPasswords,
-	AccountPasswordsResponse,
-	AccountRemoveYubiKeyResponse,
-	AccountTokenResponse,
-	AccountUpgradeResponse,
-	Password,
-	PasswordData,
-	ServerInfoResponse,
-	ServerReportResponse,
-	ServerStatsResponse,
-	StandardResponse,
-};
+function plain(response: RawResponse | Failure): Result {
+	return isFailure(response) ? response : success;
+}
 
-export { PasskyAPI, Blake2b, Argon2id, XChaCha20, Error, Errors, Validate };
+function credentials(session: Session) {
+	return { username: session.username, password: session.token };
+}
+
+function isSessionValid(session: Session): boolean {
+	return Validate.masterUsername(session.username) && Validate.token(session.token);
+}
+
+function serialize(entry: EncryptedEntry): Record<keyof EncryptedEntry, string> {
+	return {
+		website: entry.website,
+		username: entry.username,
+		password: entry.password,
+		message: entry.message,
+		folder: entry.folder,
+		favorite: entry.favorite,
+		otp: entry.otp,
+		kind: entry.kind,
+		data: entry.data,
+	};
+}
+
+function readKdf(value: unknown): string | null | undefined {
+	if (value === null || value === undefined) return null;
+	if (typeof value === "string" && parseKdf(value)) return value;
+
+	return undefined;
+}
+
+function readYubiKeys(value: unknown): string[] | null {
+	if (value === null || value === undefined || value === "") return [];
+	if (typeof value !== "string") return null;
+
+	return value.split(";").filter(Boolean);
+}
+
+function readBackupCodes(value: unknown): string[] | null {
+	if (typeof value !== "string") return null;
+
+	return value.split(";").filter(Boolean);
+}
+
+function readEntries(response: RawResponse, key: string): StoredEncryptedEntry[] | null {
+	const value = response[key];
+	if (value === undefined && response.error === ErrorCode.NO_SAVED_PASSWORDS) return [];
+	if (!Array.isArray(value)) return null;
+
+	const entries: StoredEncryptedEntry[] = [];
+
+	for (const item of value) {
+		if (!item || typeof item !== "object") return null;
+
+		const candidate = item as Record<string, unknown>;
+		if (!Validate.passwordId(candidate.id)) return null;
+
+		const entry = { id: candidate.id } as StoredEncryptedEntry;
+		for (const field of entryFields) {
+			const text = candidate[field] ?? (optionalEntryFields.includes(field) ? "" : undefined);
+			if (typeof text !== "string") return null;
+			entry[field] = text;
+		}
+
+		entries.push(entry);
+	}
+
+	return entries;
+}

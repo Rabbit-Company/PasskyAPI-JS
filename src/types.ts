@@ -1,275 +1,93 @@
-import type { Error } from "./errors";
+import type { StoredEncryptedEntry } from "./vault.ts";
 
-/**
- * Represents data related to a stored password.
- * @interface
- */
-export interface PasswordData {
-	website: string;
+/** A signed in legacy API session. */
+export interface Session {
+	/** The account username. */
 	username: string;
-	password: string;
-	message: string;
+	/** The session token from {@link PasskyServer.getToken}. */
+	token: string;
 }
 
-/**
- * Represents a password entry with a unique ID.
- * @interface
- */
-export interface Password {
-	id: number;
-	website: string;
-	username: string;
-	password: string;
-	message: string;
+/** Public information about a Passky server. */
+export interface ServerInfo {
+	/** Server version. */
+	version: string;
+	/** Country code where the server runs. */
+	location: string;
+	/** Number of accounts. */
+	users: number;
+	/** Most accounts the server accepts, or a negative number for no limit. */
+	maxUsers: number;
+	/** Number of stored items across all accounts. */
+	passwords: number;
+	/** Most items a free account may store. */
+	maxPasswords: number;
 }
 
-/**
- * Represents a standard response structure with an error code and information message.
- * @interface
- */
-export interface ErrorResponse {
-	/** The error code associated with the response. */
-	error: Exclude<Error, Error.SUCCESS | Error.NO_SAVED_PASSWORDS>;
-	/** A descriptive message providing more information about the response. */
-	info: string;
+/** Load of a Passky server, when its owner made stats public. */
+export interface ServerStats {
+	/** CPU load. */
+	cpu: number;
+	/** Number of CPU cores. */
+	cores: number;
+	/** Used memory in bytes. */
+	memoryUsed: number;
+	/** Total memory in bytes. */
+	memoryTotal: number;
+	/** Used disk space in bytes. */
+	diskUsed: number;
+	/** Total disk space in bytes. */
+	diskTotal: number;
 }
 
-/**
- * Represents a standard response structure with an error code and information message.
- * @interface
- */
-export interface StandardResponse {
-	/** The error code associated with the response. */
-	error: Error;
-	/** A descriptive message providing more information about the response. */
-	info: string;
+/** Anonymous usage report of a Passky server, when its owner made reports public. */
+export interface ServerReport {
+	/** Accounts used recently. */
+	activeUsers: number;
+	/** New accounts per day. */
+	results: { date: string; newcomers: number }[];
 }
 
-/**
- * Represents a response containing server information.
- * @typedef
- */
-export type ServerInfoResponse =
-	| {
-			/** Indicates a successful operation with Error.SUCCESS. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing details about the success. */
-			info: string;
-			/** The current server version. */
-			version: string;
-			/** The server location. */
-			location: string;
-			/** The number of registered users. */
-			users: number;
-			/** The maximum allowed number of users. */
-			maxUsers: number;
-			/** The number of stored passwords. */
-			passwords: number;
-			/** The maximum allowed number of passwords. */
-			maxPasswords: number;
-			/** The hashing cost factor. */
-			hashingCost: number;
-	  }
-	| {
-			/** Indicates an error occurred with an Error value other than SUCCESS. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing details about the error. */
-			info: string;
-	  };
+/** What the legacy API returns after signing in. */
+export interface Login {
+	/** Session token for the following calls. */
+	token: string;
+	/** The account's key derivation parameters, or `null` for accounts that were never upgraded. */
+	kdf: string | null;
+	/** Whether an authenticator app is required. */
+	twoFactor: boolean;
+	/** Public ids of linked YubiKeys. */
+	yubiKeys: string[];
+	/** Most items this account may store. */
+	maxPasswords: number;
+	/** When premium ends, as `YYYY-MM-DD`, or `null`. */
+	premiumExpires: string | null;
+	/** The encrypted vault. */
+	passwords: StoredEncryptedEntry[];
+}
 
-/**
- * Represents a response containing server resource statistics.
- * @typedef
- */
-export type ServerStatsResponse =
-	| {
-			/** Indicates a successful operation with Error.SUCCESS. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing details about the success. */
-			info: string;
-			/** The CPU usage percentage. */
-			cpu: number;
-			/** The number of CPU cores available. */
-			cores: number;
-			/** The memory usage in bytes. */
-			memoryUsed: number;
-			/** The total memory available in bytes. */
-			memoryTotal: number;
-			/** The disk usage in bytes. */
-			diskUsed: number;
-			/** The total disk space available in bytes. */
-			diskTotal: number;
-	  }
-	| {
-			/** Indicates an error occurred with an Error value other than SUCCESS. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing details about the error. */
-			info: string;
-	  };
+/** A new authenticator app setup from the legacy API. */
+export interface TwoFactorSetup {
+	/** Base32 secret to enter in the authenticator app. */
+	secret: string;
+	/** `otpauth://` URI to show as a QR code. */
+	uri: string;
+	/** One time backup codes. */
+	backupCodes: string[];
+}
 
-/**
- * Represents a response containing server activity reports.
- * @typedef
- */
-export type ServerReportResponse =
-	| {
-			/** Indicates a successful operation with Error.SUCCESS. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing details about the success. */
-			info: string;
-			/** The number of active users on the server. */
-			activeUsers: number;
-			/** A list of report results containing date and newcomer information. */
-			results: {
-				/** The date of the report entry. */
-				date: string;
-				/** The number of newcomers on the given date. */
-				newcomers: number;
-			}[];
-	  }
-	| {
-			/** Indicates an error occurred with an Error value other than SUCCESS. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing details about the error. */
-			info: string;
-	  };
+/** The account limits after redeeming a premium license. */
+export interface Premium {
+	/** Most items the account may store now. */
+	maxPasswords: number;
+	/** When premium ends, as `YYYY-MM-DD`. */
+	premiumExpires: string;
+}
 
-/**
- * Represents a response containing account token and related information.
- * @typedef
- */
-export type AccountTokenResponse =
-	| {
-			/** Indicates a successful operation with Error.SUCCESS. */
-			error: Error.SUCCESS | Error.NO_SAVED_PASSWORDS;
-			/** A descriptive message providing details about the success. */
-			info: string;
-			/** The account token. */
-			token: string;
-			/** Indicates whether the account has 2FA enabled. */
-			auth: boolean;
-			/** The Yubico keys associated with the account. */
-			yubico: string;
-			/** The maximum number of passwords allowed. */
-			max_passwords: number;
-			/** The timestamp for premium expiry. */
-			premium_expires: number;
-			/** A list of stored passwords. */
-			passwords: Password[];
-	  }
-	| {
-			/** Indicates an error occurred with an Error value other than SUCCESS. */
-			error: Exclude<Error, Error.SUCCESS | Error.NO_SAVED_PASSWORDS>;
-			/** A descriptive message providing details about the error. */
-			info: string;
-	  };
-
-/**
- * Represents a response containing account passwords.
- * @typedef
- */
-export type AccountPasswordsResponse =
-	| {
-			/** Indicates a successful operation with Error.SUCCESS. */
-			error: Error.SUCCESS | Error.NO_SAVED_PASSWORDS;
-			/** A descriptive message providing details about the success. */
-			info: string;
-			/** A list of stored passwords. */
-			passwords: Password[];
-	  }
-	| {
-			/** Indicates an error occurred with an Error value other than SUCCESS. */
-			error: Exclude<Error, Error.SUCCESS | Error.NO_SAVED_PASSWORDS>;
-			/** A descriptive message providing details about the error. */
-			info: string;
-	  };
-
-export type AccountEnable2FaResponse =
-	| {
-			/** Indicates a successful operation with Error.SUCCESS. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing details about the success. */
-			info: string;
-			/** The secret key for 2FA. */
-			secret: string;
-			/** The QR code for setting up 2FA. */
-			qrcode: string;
-			/** Backup codes for 2FA. */
-			codes: string;
-	  }
-	| {
-			/** Indicates an error occurred with an Error value other than SUCCESS. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing details about the error. */
-			info: string;
-	  };
-
-export type AccountAddYubiKeyResponse =
-	| {
-			/** Indicates a successful operation with Error.SUCCESS. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing details about the success. */
-			info: string;
-			/** The Yubico keys associated with the account. */
-			yubico: string;
-			/** Backup codes for 2FA. */
-			codes: string;
-	  }
-	| {
-			/** Indicates an error occurred with an Error value other than SUCCESS. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing details about the error. */
-			info: string;
-	  };
-
-export type AccountRemoveYubiKeyResponse =
-	| {
-			/** The error code associated with the response. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing more information about the response. */
-			info: string;
-			/** The Yubico keys associated with the account. */
-			yubico: string;
-	  }
-	| {
-			/** The error code associated with the response. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing more information about the response. */
-			info: string;
-	  };
-
-export type AccountUpgradeResponse =
-	| {
-			/** The error code associated with the response. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing more information about the response. */
-			info: string;
-			/** The maximum number of passwords allowed after the upgrade. */
-			max_passwords: number;
-			/** The premium expiry date as a string. */
-			premium_expires: string;
-	  }
-	| {
-			/** The error code associated with the response. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing more information about the response. */
-			info: string;
-	  };
-
-export type AccountImportPasswords =
-	| {
-			/** The error code associated with the response. */
-			error: Error.SUCCESS;
-			/** A descriptive message providing more information about the response. */
-			info: string;
-			/** The number of passwords successfully imported. */
-			import_success: number;
-			/** The number of passwords that failed to import. */
-			import_error: number;
-	  }
-	| {
-			/** The error code associated with the response. */
-			error: Exclude<Error, Error.SUCCESS>;
-			/** A descriptive message providing more information about the response. */
-			info: string;
-	  };
+/** How many items an import stored. */
+export interface ImportSummary {
+	/** Items stored. */
+	imported: number;
+	/** Items the server refused. */
+	failed: number;
+}

@@ -1,8 +1,26 @@
 {
 	"name": "@rabbit-company/passky-api",
-	"version": "8.1.0",
-	"exports": "./src/passky-api.ts",
+	"version": "10.0.0",
+	"exports": "./src/passky.ts",
 	"publish": {
-		"include": ["LICENSE", "README.md", "src/passky-api.ts", "src/errors.ts", "src/types.ts", "src/validate.ts"]
+		"include": [
+			"LICENSE",
+			"README.md",
+			"src/passky.ts",
+			"src/errors.ts",
+			"src/encoding.ts",
+			"src/http.ts",
+			"src/kdf.ts",
+			"src/passky-api.ts",
+			"src/types.ts",
+			"src/validate.ts",
+			"src/vault.ts",
+			"src/v1/client.ts",
+			"src/v1/errors.ts",
+			"src/v1/http.ts",
+			"src/v1/session.ts",
+			"src/v1/shape.ts",
+			"src/v1/types.ts"
+		]
 	}
 }
