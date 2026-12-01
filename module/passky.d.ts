@@ -687,6 +687,573 @@ export declare namespace Validate {
 	 */
 	function encryptedField(value: string, maximum: number): boolean;
 }
+/** Stable codes of {@link SharingError}. */
+export type SharingErrorCode = "LEGACY_KEY" | "INVALID_IDENTITY" | "CONTACT_MISMATCH" | "UNVERIFIED_CONTACT" | "KEY_CHANGED" | "INVALID_MANIFEST" | "ROLLBACK" | "NOT_A_MEMBER" | "NOT_ALLOWED" | "INVALID_GRANT" | "INVALID_ITEM";
+/** A sharing check failed. The code says which one, so apps can show the right message. */
+export declare class SharingError extends Error {
+	readonly code: SharingErrorCode;
+	/**
+	 * Creates a sharing error.
+	 *
+	 * @param code - Which check failed.
+	 * @param message - Readable description.
+	 */
+	constructor(code: SharingErrorCode, message: string);
+}
+/** The public part of a sharing identity, as the server stores and hands it out. */
+export interface IdentityBundle {
+	/** Protocol version. */
+	version: 1;
+	/** Owner of the identity, in lower case. */
+	username: string;
+	/** Ed25519 public key in base64. */
+	signingKey: string;
+	/** X-Wing public key in base64. */
+	encryptionKey: string;
+}
+/** An identity as stored on the server: the public bundle, its self-signature and the encrypted secret keys. */
+export interface IdentityRecord {
+	/** The public keys. */
+	bundle: IdentityBundle;
+	/** Ed25519 signature of the bundle by its own signing key, in base64. */
+	signature: string;
+	/** The secret keys, encrypted with the owner's vault key. Readable only by the owner. */
+	secrets: string;
+}
+/** Someone's public sharing keys. Only share with a contact after {@link matchesContactCode} or {@link matchesContactQr} confirmed it. */
+export interface Contact {
+	/** Username in lower case. */
+	username: string;
+	/** Ed25519 public key. */
+	signingKey: Uint8Array;
+	/** X-Wing public key. */
+	encryptionKey: Uint8Array;
+}
+/** Your own sharing identity with its secret keys. Keep it in memory only. */
+export interface Identity extends Contact {
+	/** Ed25519 secret key. */
+	signingSecret: Uint8Array;
+	/** X-Wing secret key. */
+	encryptionSecret: Uint8Array;
+}
+/**
+ * Creates a new sharing identity for an account: an Ed25519 signing key and an X-Wing encryption key.
+ *
+ * @param username - The account's username.
+ * @param vaultKey - The account's vault key. Legacy keys are refused, upgrade the account first.
+ * @returns The identity for this session and the record to store on the server.
+ * @throws {SharingError} With `LEGACY_KEY` for accounts that were never upgraded.
+ */
+export declare function createIdentity(username: string, vaultKey: VaultKey): Promise<{
+	identity: Identity;
+	record: IdentityRecord;
+}>;
+/**
+ * Checks a public identity record: the username, the key sizes and the self-signature. This proves the keys belong
+ * together, not who owns them. Compare the contact code with the person before sharing.
+ *
+ * @param record - The record from the server.
+ * @param username - The username it was requested for.
+ * @returns The contact's public keys.
+ * @throws {SharingError} With `INVALID_IDENTITY` when anything does not match.
+ */
+export declare function readContact(record: Pick<IdentityRecord, "bundle" | "signature">, username: string): Promise<Contact>;
+/**
+ * Opens your own identity record with the vault key and checks that the secret keys belong to the public ones.
+ *
+ * @param record - The record from the server.
+ * @param username - The account's username.
+ * @param vaultKey - The account's vault key.
+ * @returns The identity with its secret keys.
+ * @throws {SharingError} With `INVALID_IDENTITY` when the record was changed or belongs to someone else.
+ */
+export declare function openIdentity(record: IdentityRecord, username: string, vaultKey: VaultKey): Promise<Identity>;
+/**
+ * The 32 byte fingerprint of a contact, from the username and the signing key.
+ *
+ * @param contact - The contact.
+ * @returns The fingerprint.
+ */
+export declare function fingerprint(contact: Pick<Contact, "username" | "signingKey">): Uint8Array;
+/**
+ * The 30 digit contact code people compare to verify each other, shown as six groups of five digits.
+ *
+ * @param contact - The contact, or your own identity.
+ * @returns For example `05843 19274 66310 08452 91736 25048`.
+ *
+ * @example
+ * ```ts
+ * import { contactCode, createIdentity, createKdf, deriveKeys } from "@rabbit-company/passky-api";
+ *
+ * const { vaultKey } = await deriveKeys("ana.novak", "4d7f2a9c1e8b", createKdf());
+ * const { identity } = await createIdentity("ana.novak", vaultKey);
+ * contactCode(identity); // six groups of five digits
+ * ```
+ */
+export declare function contactCode(contact: Pick<Contact, "username" | "signingKey">): string;
+/**
+ * Checks a contact code that the person read out or sent you. Spaces and separators are ignored.
+ *
+ * @param contact - The contact the server returned.
+ * @param code - The code from the person.
+ * @returns `true` when it matches.
+ */
+export declare function matchesContactCode(contact: Pick<Contact, "username" | "signingKey">, code: string): boolean;
+/**
+ * The text to put into a QR code so another device can verify this contact without typing.
+ *
+ * @param contact - The contact, or your own identity.
+ * @returns A `passky-contact:` string with the username and the full fingerprint.
+ */
+export declare function contactQr(contact: Pick<Contact, "username" | "signingKey">): string;
+/**
+ * Checks a scanned contact QR code against the contact the server returned.
+ *
+ * @param contact - The contact the server returned.
+ * @param qr - The scanned text.
+ * @returns `true` when the username and the full fingerprint match.
+ */
+export declare function matchesContactQr(contact: Pick<Contact, "username" | "signingKey">, qr: string): boolean;
+/**
+ * Reads the username out of a scanned contact QR code, to look the contact up on the server.
+ *
+ * @param qr - The scanned text.
+ * @returns The username, or `null` when it is not a Passky contact code.
+ */
+export declare function contactQrUsername(qr: string): string | null;
+/** What a member of a shared folder may do. Owners manage members, editors change items, viewers only read. */
+export type Role = "owner" | "editor" | "viewer";
+/** One member in a {@link Manifest}. */
+export interface Member {
+	/** Username in lower case. */
+	username: string;
+	/** The member's Ed25519 public key in base64, as the owner verified it. */
+	signingKey: string;
+	/** What the member may do. */
+	role: Role;
+}
+/** The member list of a shared folder, signed by its owner. */
+export interface Manifest {
+	/** Protocol version. */
+	version: 1;
+	/** Random id chosen by the owner's device. */
+	folderId: string;
+	/** Grows by one with every change, so an older list can be refused. */
+	revision: number;
+	/** Grows by one every time the folder key is replaced. */
+	epoch: number;
+	/** Username of the owner. */
+	owner: string;
+	/** Every member, the owner included. */
+	members: Member[];
+	/** Hash of the previous signed list in base64, or `null` for the first one. */
+	previous: string | null;
+}
+/** A {@link Manifest} with the owner's signature. */
+export interface SignedManifest {
+	/** The member list. */
+	manifest: Manifest;
+	/** The owner's Ed25519 signature in base64. */
+	signature: string;
+}
+/** A folder key encrypted for one member with X-Wing and signed by the sender. */
+export interface Grant {
+	/** The folder it opens. */
+	folderId: string;
+	/** The key epoch it opens. */
+	epoch: number;
+	/** Who can open it. */
+	recipient: string;
+	/** Who made it. */
+	sender: string;
+	/** The X-Wing ciphertext in base64. */
+	ciphertext: string;
+	/** The folder key, encrypted with the key derived from the X-Wing secret. */
+	key: string;
+	/** The sender's Ed25519 signature in base64. */
+	signature: string;
+}
+/** A shared item: its encrypted fields, who wrote it and their signature. */
+export interface SignedItem {
+	/** Random id chosen by the device that created the item. */
+	uid: string;
+	/** The folder it belongs to. */
+	folderId: string;
+	/** The folder key epoch it is encrypted with. */
+	epoch: number;
+	/** Grows by one with every change, so an older version can be refused. */
+	revision: number;
+	/** Username of the member who wrote this version. */
+	author: string;
+	/** The encrypted fields, in the normal item format under the folder key. */
+	entry: EncryptedEntry;
+	/** The author's Ed25519 signature in base64. */
+	signature: string;
+}
+/** Someone to add to a folder: a verified contact and their role. */
+export interface Invitee {
+	/** The contact, verified with their contact code. */
+	contact: Contact;
+	/** What they may do. Only the creator is an owner. */
+	role: Exclude<Role, "owner">;
+}
+/** A new folder or a new folder key: everything the owner's device sends to the server. */
+export interface FolderChange {
+	/** The folder key. Keep it in memory to encrypt items. */
+	key: Uint8Array;
+	/** The signed member list. */
+	manifest: SignedManifest;
+	/** One grant per member, the owner included. */
+	grants: Grant[];
+}
+/**
+ * The hash of a signed member list, which the next list stores in `previous`.
+ *
+ * @param signed - The signed member list.
+ * @returns The hash in base64.
+ */
+export declare function manifestHash(signed: SignedManifest): string;
+/**
+ * The folder key as a vault key, to encrypt and decrypt items with the normal item functions.
+ *
+ * @param key - The folder key.
+ * @returns A vault key for {@link encryptEntry} and {@link decryptEntry}.
+ */
+export declare function folderVaultKey(key: Uint8Array): VaultKey;
+/**
+ * Encrypts a folder key for one member. The key is derived from a fresh X-Wing secret together with the folder, the
+ * epoch, the recipient and the sender, and the result is signed by the sender.
+ *
+ * @param sender - Your identity.
+ * @param recipient - The member's verified contact.
+ * @param folderId - The folder.
+ * @param epoch - The key epoch.
+ * @param key - The folder key.
+ * @returns The grant to store on the server.
+ */
+export declare function grantKey(sender: Identity, recipient: Contact, folderId: string, epoch: number, key: Uint8Array): Promise<Grant>;
+/**
+ * Opens a folder key meant for you, after checking that the verified owner signed it for this folder and epoch.
+ *
+ * @param grant - The grant from the server.
+ * @param me - Your identity.
+ * @param sender - The verified contact of the folder owner.
+ * @param expected - The folder and epoch from the verified member list.
+ * @returns The folder key.
+ * @throws {SharingError} With `INVALID_GRANT` when anything does not match.
+ */
+export declare function openGrant(grant: Grant, me: Identity, sender: Contact, expected: {
+	folderId: string;
+	epoch: number;
+}): Promise<Uint8Array>;
+/**
+ * Creates a shared folder: a random folder key, the first member list signed by you as the owner, and a grant for
+ * every member and for yourself.
+ *
+ * @param owner - Your identity.
+ * @param invitees - Verified contacts and their roles.
+ * @returns The folder key, the signed member list and the grants.
+ */
+export declare function createFolder(owner: Identity, invitees: Invitee[]): Promise<FolderChange>;
+/**
+ * Changes members or roles. Removing a member, or passing `rotate`, replaces the folder key, so removed members can
+ * not read anything written afterwards. Items must then be encrypted again with the new key and signed.
+ *
+ * @param owner - Your identity, the folder owner.
+ * @param current - The current verified member list.
+ * @param invitees - Every member after the change, except you.
+ * @param options - The current folder key, and whether to replace it even without removals.
+ * @returns The new member list and grants, and the folder key to use from now on.
+ * @throws {SharingError} With `NOT_ALLOWED` when you are not the owner.
+ */
+export declare function changeMembers(owner: Identity, current: SignedManifest, invitees: Invitee[], options: {
+	key: Uint8Array;
+	rotate?: boolean;
+}): Promise<FolderChange>;
+/**
+ * Checks a member list from the server: signed by the verified owner, for the expected folder, not older than the
+ * last one you saw, and chained to it when it is the next one.
+ *
+ * @param signed - The signed member list from the server.
+ * @param owner - The verified contact of the folder owner.
+ * @param known - The folder id, and the last revision and hash you saw, if any.
+ * @returns The verified member list.
+ * @throws {SharingError} With `INVALID_MANIFEST`, `ROLLBACK` or `NOT_A_MEMBER`.
+ */
+export declare function verifyManifest(signed: SignedManifest, owner: Contact, known: {
+	folderId: string;
+	revision?: number;
+	hash?: string;
+	me?: string;
+}): Promise<Manifest>;
+/**
+ * Signs an encrypted item as its author.
+ *
+ * @param author - Your identity.
+ * @param item - The encrypted item and its place: folder, epoch, uid and revision.
+ * @returns The signed item to store on the server.
+ */
+export declare function signItem(author: Identity, item: Omit<SignedItem, "signature" | "author">): Promise<SignedItem>;
+/**
+ * Checks a shared item: written by a member who may edit, signed with the key the owner verified, for this folder,
+ * at the current epoch, and not older than the version you saw.
+ *
+ * @param item - The signed item from the server.
+ * @param manifest - The verified member list.
+ * @param known - The last revision of this item you saw, if any.
+ * @throws {SharingError} With `INVALID_ITEM` or `ROLLBACK`.
+ */
+export declare function verifyItem(item: SignedItem, manifest: Manifest, known?: {
+	revision?: number;
+}): Promise<void>;
+/**
+ * Encrypts the folder name with the folder key, bound to the folder.
+ *
+ * @param name - The folder name.
+ * @param key - The folder key.
+ * @param folderId - The folder.
+ * @returns The encrypted name.
+ */
+export declare function encryptFolderName(name: string, key: Uint8Array, folderId: string): Promise<string>;
+/**
+ * Decrypts the folder name.
+ *
+ * @param sealed - The encrypted name.
+ * @param key - The folder key.
+ * @param folderId - The folder.
+ * @returns The folder name.
+ * @throws {SharingError} With `INVALID_MANIFEST` when it was changed.
+ */
+export declare function decryptFolderName(sealed: string, key: Uint8Array, folderId: string): Promise<string>;
+/**
+ * A new random id for an item in a shared folder.
+ *
+ * @returns The id.
+ */
+export declare function newItemId(): string;
+/** Sends one request to the REST API with the session token. */
+export type SharingRequest = (method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, options?: {
+	body?: unknown;
+}) => Promise<any>;
+/** What this account remembers about one shared folder. */
+export interface FolderState {
+	/** The last member list revision seen. */
+	revision: number;
+	/** The hash of that member list, to check the next one continues it. */
+	hash: string;
+	/** The last revision seen of each item, by item id. */
+	items: Record<string, number>;
+}
+/** What this account remembers between sessions: verified contacts and the last versions it saw. */
+export interface SharingState {
+	/** Verified contacts: username to Ed25519 public key in base64. */
+	contacts: Record<string, string>;
+	/** The last member list and item revisions seen in each folder. */
+	folders: Record<string, FolderState>;
+}
+/** A shared folder in a list, with what could be verified about it. */
+export interface FolderSummary {
+	/** The folder id. */
+	folderId: string;
+	/** Username of the owner. */
+	owner: string;
+	/** The decrypted folder name, or `null` when it could not be verified. */
+	name: string | null;
+	/** Your role in the folder. */
+	role: Role;
+	/** Whether you accepted the invitation. */
+	accepted: boolean;
+	/** Members and their roles, from the verified member list. Empty when it could not be verified. */
+	members: {
+		username: string;
+		role: Role;
+	}[];
+	/** `null` when everything checked out, otherwise why the folder can not be used, for example `UNVERIFIED_CONTACT` until you verify the owner. */
+	problem: SharingErrorCode | null;
+}
+/** An item in a shared folder. */
+export interface SharedEntry {
+	/** The item's id in the folder. */
+	uid: string;
+	/** The decrypted item. */
+	entry: Entry;
+	/** Who wrote the current version. */
+	author: string;
+	/** The item's revision. */
+	revision: number;
+	/** When it last changed, as an ISO 8601 time. */
+	updatedAt: string;
+}
+/** An opened shared folder: its verified summary, items and the ids of items that failed verification. */
+export interface SharedFolder extends FolderSummary {
+	/** Items that verified and decrypted. */
+	entries: SharedEntry[];
+	/** Items that did not verify or decrypt, with the reason. */
+	damaged: {
+		uid: string;
+		problem: SharingErrorCode;
+	}[];
+}
+/**
+ * Password sharing for one signed in, unlocked account. Get it from {@link PasskySession.sharing} or
+ * {@link PasskySession.setUpSharing}.
+ *
+ * Every folder, key and item from the server is verified against contacts you verified with their contact code, so a
+ * server can not read, change, forge or roll back what you share.
+ *
+ * @example
+ * ```ts
+ * import { Passky } from "@rabbit-company/passky-api";
+ *
+ * const { session } = await new Passky("https://eu.passky.org").signIn("ana.novak", "4d7f2a9c1e8b");
+ * const sharing = (await session?.sharing()) ?? (await session?.setUpSharing("4d7f2a9c1e8b"));
+ * await sharing?.verifyContact("bob.kovac", "05843 19274 66310 08452 91736 25048");
+ * ```
+ */
+export declare class SharingClient {
+	#private;
+	private readonly request;
+	readonly me: Identity;
+	private readonly vaultKey;
+	private state;
+	private stateRevision;
+	/**
+	 * Creates a sharing client. Use {@link PasskySession.sharing} instead.
+	 *
+	 * @param request - Sends a request with the session token.
+	 * @param me - Your identity.
+	 * @param vaultKey - Your vault key, to encrypt the sharing state.
+	 * @param state - The decrypted sharing state.
+	 * @param stateRevision - The revision of the stored state.
+	 */
+	constructor(request: SharingRequest, me: Identity, vaultKey: VaultKey, state: SharingState, stateRevision: number);
+	/** Your contact code, to read out or send to people who want to share with you. */
+	get contactCode(): string;
+	/** Your contact QR text, for people who scan it to verify you. */
+	get contactQr(): string;
+	/** The revision of the stored sharing state. Remember it and pass it to {@link PasskySession.sharing} to detect a rollback. */
+	get revision(): number;
+	/** Usernames you verified, in alphabetical order. */
+	get contacts(): string[];
+	/**
+	 * Looks up someone's public sharing keys. Compare {@link contactCodeOf} of the result with the code the person tells you before verifying.
+	 *
+	 * @param username - Their username.
+	 * @returns Their public keys, not yet verified.
+	 */
+	lookUp(username: string): Promise<Contact>;
+	/**
+	 * Verifies a contact with the code or QR text the person gave you, and remembers them. Sharing with someone needs
+	 * this first.
+	 *
+	 * @param username - Their username.
+	 * @param proof - The 30 digit contact code, or the scanned contact QR text.
+	 * @returns `true` when it matched and the contact was saved, `false` when it did not match.
+	 */
+	verifyContact(username: string, proof: string): Promise<boolean>;
+	/**
+	 * Forgets a verified contact. Sharing with them needs a new verification.
+	 *
+	 * @param username - Their username.
+	 */
+	forgetContact(username: string): Promise<void>;
+	/**
+	 * Loads a verified contact and checks that the server still has the same key.
+	 *
+	 * @param username - Their username.
+	 * @returns Their verified keys.
+	 * @throws {SharingError} With `UNVERIFIED_CONTACT` before verification, or `KEY_CHANGED` when the server now has another key.
+	 */
+	contact(username: string): Promise<Contact>;
+	/**
+	 * Lists your shared folders and invitations, verified as far as your verified contacts allow.
+	 *
+	 * @returns Every folder you belong to.
+	 */
+	folders(): Promise<FolderSummary[]>;
+	/**
+	 * Opens a shared folder: verifies the member list, the folder key and every item, and decrypts them.
+	 *
+	 * @param folderId - The folder.
+	 * @returns The folder with its items. Items that fail verification are listed in `damaged`.
+	 * @throws {SharingError} When the owner is not verified or the member list or key does not verify.
+	 */
+	open(folderId: string): Promise<SharedFolder>;
+	/**
+	 * Creates a shared folder. Every member must be a verified contact.
+	 *
+	 * @param name - The folder name.
+	 * @param members - Usernames and roles of the people to invite.
+	 * @returns The new folder id.
+	 */
+	create(name: string, members: {
+		username: string;
+		role: Exclude<Role, "owner">;
+	}[]): Promise<string>;
+	/**
+	 * Accepts an invitation after verifying the folder. The owner must be a verified contact.
+	 *
+	 * @param folderId - The folder.
+	 */
+	accept(folderId: string): Promise<void>;
+	/**
+	 * Leaves a folder you were invited to.
+	 *
+	 * @param folderId - The folder.
+	 */
+	leave(folderId: string): Promise<void>;
+	/**
+	 * Deletes a folder you own, with all of its items.
+	 *
+	 * @param folderId - The folder.
+	 */
+	delete(folderId: string): Promise<void>;
+	/**
+	 * Adds an item to a folder you can edit.
+	 *
+	 * @param folderId - The folder.
+	 * @param entry - The item.
+	 * @returns The item's id in the folder.
+	 */
+	addItem(folderId: string, entry: Entry): Promise<string>;
+	/**
+	 * Replaces an item in a folder you can edit.
+	 *
+	 * @param folderId - The folder.
+	 * @param uid - The item's id.
+	 * @param entry - The new content.
+	 */
+	updateItem(folderId: string, uid: string, entry: Entry): Promise<void>;
+	/**
+	 * Deletes an item from a folder you can edit.
+	 *
+	 * @param folderId - The folder.
+	 * @param uid - The item's id.
+	 */
+	deleteItem(folderId: string, uid: string): Promise<void>;
+	/**
+	 * Changes the members of a folder you own. Removing someone, or `rotate`, replaces the folder key and encrypts every
+	 * item again, so they can not read anything new. They may have copied passwords before, so change those passwords.
+	 *
+	 * @param folderId - The folder.
+	 * @param members - Every member after the change, except you. Each must be a verified contact.
+	 * @param options - `rotate` to replace the key even without removing anyone.
+	 * @returns Whether the folder key was replaced.
+	 */
+	changeMembers(folderId: string, members: {
+		username: string;
+		role: Exclude<Role, "owner">;
+	}[], options?: {
+		rotate?: boolean;
+	}): Promise<boolean>;
+}
+/**
+ * The contact code of someone you looked up, to compare with the code they tell you.
+ *
+ * @param contact - The contact from {@link SharingClient.lookUp}.
+ * @returns The 30 digit code in six groups.
+ */
+export declare function contactCodeOf(contact: Contact): string;
 /** A second factor an account can sign in with. */
 export type SecondFactorMethod = "totp" | "yubikey" | "security-key" | "backup-code";
 /** Public information about a server, from {@link Passky.info}. */
@@ -1156,6 +1723,31 @@ export declare class PasskySession {
 	signOut(): Promise<void>;
 	/** Signs out every session of the account, this one included. */
 	signOutEverywhere(): Promise<void>;
+	/**
+	 * Sets up password sharing for this account: creates its signing and encryption keys and stores them encrypted with
+	 * the vault key. Needs an upgraded (Argon2id) account.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 * @returns The sharing client.
+	 * @throws {PasskyApiError} With `IDENTITY_EXISTS` when sharing is already set up.
+	 */
+	setUpSharing(masterPassword: string): Promise<SharingClient>;
+	/**
+	 * Opens password sharing for this account. Open it again after a master password change.
+	 *
+	 * @param options - The sharing state revision this device saw last, to detect a server that sends an older state.
+	 * @returns The sharing client, or `null` when sharing is not set up yet.
+	 * @throws {SharingError} With `ROLLBACK` when the stored state is older than `knownRevision`, or `INVALID_IDENTITY` when it was changed.
+	 */
+	sharing(options?: {
+		knownRevision?: number;
+	}): Promise<SharingClient | null>;
+	/**
+	 * Stops sharing: removes this account's sharing keys, the folders it owns and its memberships.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 */
+	stopSharing(masterPassword: string): Promise<void>;
 }
 /** What {@link Passky.register} needs to create an account. */
 export interface Registration {

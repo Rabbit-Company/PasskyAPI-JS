@@ -19,7 +19,9 @@ import {
 	type StoredEncryptedEntry,
 	type StoredEntry,
 } from "../vault.ts";
+import { SharingError, createIdentity, openIdentity } from "../sharing/identity.ts";
 import { PasskyApiError, invalidInput, translated } from "./errors.ts";
+import { SharingClient, openState, resealSharing, type SharingRequest } from "./sharing.ts";
 import { call, type CallOptions, type Method } from "./http.ts";
 import * as shape from "./shape.ts";
 import type { AccountDetails, SecondFactor, SecondFactorMethod, SecurityKey, SecurityKeyAuthenticator, SecurityKeyCreator, TotpSetup } from "./types.ts";
@@ -634,8 +636,12 @@ export class PasskySession {
 		try {
 			const rows = shape.entries(await this.#request("GET", "passwords"));
 			const passwords = await translated(reencryptEntries(rows, this.#key().vaultKey, keys.vaultKey));
+			const identity = await this.#sharingRecord();
+			const sharing = identity ? await resealSharing(identity, this.username, this.#key().vaultKey, keys.vaultKey) : undefined;
 			token = shape.session(
-				await this.#request("PUT", "account/master-password", { body: { password, newPassword: keys.authenticationHash, kdf, passwords } }),
+				await this.#request("PUT", "account/master-password", {
+					body: { password, newPassword: keys.authenticationHash, kdf, passwords, ...(sharing ? { sharing } : {}) },
+				}),
 			).token;
 		} catch (error) {
 			this.#wipe(keys);
@@ -839,6 +845,65 @@ export class PasskySession {
 	#remember(rows: StoredEncryptedEntry[], vault: DecryptedVault): void {
 		const damaged = new Set(vault.damaged);
 		for (const row of rows) if (!damaged.has(row.id)) this.#shown.set(row.id, row);
+	}
+
+	/**
+	 * Sets up password sharing for this account: creates its signing and encryption keys and stores them encrypted with
+	 * the vault key. Needs an upgraded (Argon2id) account.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 * @returns The sharing client.
+	 * @throws {PasskyApiError} With `IDENTITY_EXISTS` when sharing is already set up.
+	 */
+	async setUpSharing(masterPassword: string): Promise<SharingClient> {
+		const password = await this.#confirm(masterPassword);
+		const vaultKey = this.#key().vaultKey;
+		const { identity, record } = await createIdentity(this.username, vaultKey);
+		await this.#request("PUT", "sharing/identity", { body: { password, ...record } });
+
+		return new SharingClient(this.#sharingRequest(), identity, vaultKey, { contacts: {}, folders: {} }, 0);
+	}
+
+	/**
+	 * Opens password sharing for this account. Open it again after a master password change.
+	 *
+	 * @param options - The sharing state revision this device saw last, to detect a server that sends an older state.
+	 * @returns The sharing client, or `null` when sharing is not set up yet.
+	 * @throws {SharingError} With `ROLLBACK` when the stored state is older than `knownRevision`, or `INVALID_IDENTITY` when it was changed.
+	 */
+	async sharing(options: { knownRevision?: number } = {}): Promise<SharingClient | null> {
+		const record = await this.#sharingRecord();
+		if (!record) return null;
+
+		const vaultKey = this.#key().vaultKey;
+		const identity = await openIdentity({ bundle: record.bundle, signature: record.signature, secrets: record.secrets }, this.username, vaultKey);
+		const revision = Number(record.stateRevision);
+		if (!Number.isSafeInteger(revision) || (options.knownRevision !== undefined && revision < options.knownRevision))
+			throw new SharingError("ROLLBACK", "The server sent an older sharing state.");
+
+		return new SharingClient(this.#sharingRequest(), identity, vaultKey, await openState(record.state ?? null, this.username, vaultKey), revision);
+	}
+
+	/**
+	 * Stops sharing: removes this account's sharing keys, the folders it owns and its memberships.
+	 *
+	 * @param masterPassword - The master password, to confirm.
+	 */
+	async stopSharing(masterPassword: string): Promise<void> {
+		await this.#request("DELETE", "sharing/identity", { body: { password: await this.#confirm(masterPassword) } });
+	}
+
+	async #sharingRecord(): Promise<{ bundle: never; signature: string; secrets: string; state: string | null; stateRevision: number } | null> {
+		try {
+			return await this.#request("GET", "sharing/identity");
+		} catch (error) {
+			if (error instanceof PasskyApiError && error.code === "NOT_FOUND") return null;
+			throw error;
+		}
+	}
+
+	#sharingRequest(): SharingRequest {
+		return (method, path, options = {}) => this.#request(method, path, options);
 	}
 
 	#close(): void {

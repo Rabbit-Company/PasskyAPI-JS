@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/passky-api",
-	"version": "10.0.0",
+	"version": "10.1.0",
 	"exports": "./src/passky.ts",
 	"publish": {
 		"include": [
@@ -20,7 +20,11 @@
 			"src/v1/http.ts",
 			"src/v1/session.ts",
 			"src/v1/shape.ts",
-			"src/v1/types.ts"
+			"src/v1/types.ts",
+			"src/sharing/bytes.ts",
+			"src/sharing/identity.ts",
+			"src/sharing/folder.ts",
+			"src/v1/sharing.ts"
 		]
 	}
 }

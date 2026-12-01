@@ -1,5 +1,24 @@
 # Changelog
 
+## 10.1.0
+
+### New
+
+- End-to-end encrypted password sharing for Passky Server 10, through `PasskySession.setUpSharing`, `sharing` and `stopSharing` and the new `SharingClient`:
+  - every account gets an Ed25519 signing key and an X-Wing (X25519 + ML-KEM-768) encryption key, created on the device and stored encrypted with the vault key
+  - people verify each other with a 30 digit contact code or a QR code before sharing, and sharing stops when a verified contact's key changes
+  - shared folders have their own key, sent to each member encrypted for their verified key and signed by the sender
+  - the owner signs the member list with roles (owner, editor, viewer), and every item is signed by its author
+  - removing a member gives the folder a new key and encrypts every item again
+  - revisions protect against a server that sends older member lists, items or sharing state
+- `SharingError` with stable codes for every refused key, signature, member list or item.
+- The building blocks are exported for other clients: contact codes and QR codes, identities, signed member lists, folder keys and signed items.
+
+### Changed
+
+- `changeMasterPassword` also encrypts the sharing keys and state again with the new key.
+- New dependencies: `@rabbit-company/ed25519` and `@rabbit-company/x-wing`.
+
 ## 10.0.0
 
 The version follows Passky 10. This release is a rewrite and is not compatible with 8.x.

@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/passky-api",
-	"version": "10.0.0",
+	"version": "10.1.0",
 	"description": "Client library for Passky Server: Argon2id key derivation, XChaCha20-Poly1305 vault encryption and the REST API",
 	"main": "./module/passky.js",
 	"browser": "./module/passky.js",
@@ -57,7 +57,9 @@
 	"dependencies": {
 		"@rabbit-company/argon2id": "^2.2.0",
 		"@rabbit-company/blake2b": "^2.1.0",
+		"@rabbit-company/ed25519": "^1.0.0",
 		"@rabbit-company/webauthn": "^1.0.1",
+		"@rabbit-company/x-wing": "^1.0.0",
 		"@rabbit-company/xchacha20": "^2.4.0"
 	}
 }

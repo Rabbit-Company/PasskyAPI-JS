@@ -136,6 +136,28 @@ await server.changeMasterPassword("username", keys.authenticationHash, otp, next
 
 The server replaces every entry and the login in one transaction and signs out all sessions. It refuses the change with `ErrorCode.VAULT_CHANGED` when another device added or removed an entry in the meantime.
 
+## Sharing
+
+Sharing is end-to-end encrypted and needs an upgraded account. Each person sets it up once and shows their contact code, which others compare in person, on a call or through a channel they trust:
+
+```ts
+const sharing = await session.setUpSharing("master password");
+console.log(sharing.contactCode); // "05843 19274 66310 08452 91736 25048"
+```
+
+Verify a contact with their code, or with the text of their QR code, before sharing with them:
+
+```ts
+import { emptyEntry } from "@rabbit-company/passky-api";
+
+if (!(await sharing.verifyContact("bob.kovac", "05843 19274 66310 08452 91736 25048"))) throw new Error("The contact code does not match.");
+
+const folderId = await sharing.create("Family", [{ username: "bob.kovac", role: "editor" }]);
+await sharing.addItem(folderId, emptyEntry({ website: "bank.example", username: "ana.novak", password: "9f3b7c21d6e4" }));
+```
+
+On the next device or after signing in again, open sharing with `session.sharing()`. The other person accepts with `sharing.accept(folderId)` and reads the folder with `sharing.open(folderId)`. Everything the server returns is checked: a changed key, a member list the owner did not sign, an older version or an item from someone who may not edit throws a `SharingError`.
+
 ## Development
 
 ```bash
