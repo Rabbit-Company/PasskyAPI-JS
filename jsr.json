@@ -24,6 +24,8 @@
 			"src/sharing/bytes.ts",
 			"src/sharing/identity.ts",
 			"src/sharing/folder.ts",
+			"src/sharing/signing.ts",
+			"src/vault-index.ts",
 			"src/v1/sharing.ts"
 		]
 	}
