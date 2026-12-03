@@ -21,7 +21,7 @@ export const entryKinds = ["login", "ssh-key", "pgp-key", "passkey", "note", "ca
 export type EntryKind = (typeof entryKinds)[number];
 
 /** Most characters the `data` field of an item may hold before encryption. */
-export const MAX_ENTRY_DATA = 32_768;
+export const MAX_ENTRY_DATA = 65_536;
 
 /** A decrypted vault item. Create one with {@link emptyEntry}. */
 export interface Entry {
@@ -132,7 +132,7 @@ const encryptedLimits: Record<Field, { maximum: number; error: ErrorCode }> = {
 	favorite: { maximum: 255, error: ErrorCode.INVALID_ENCRYPTED_FAVORITE },
 	otp: { maximum: 1_024, error: ErrorCode.INVALID_ENCRYPTED_OTP },
 	kind: { maximum: 255, error: ErrorCode.INVALID_ENTRY_KIND },
-	data: { maximum: 70_000, error: ErrorCode.INVALID_ENTRY_DATA },
+	data: { maximum: 140_000, error: ErrorCode.INVALID_ENTRY_DATA },
 };
 
 const paddingBlocks: Record<Field, number> = {
@@ -176,7 +176,7 @@ const plainChecks: Record<Field, { valid: (value: never) => boolean; error: Erro
 	favorite: { valid: (value: boolean) => typeof value === "boolean", error: ErrorCode.INVALID_ENCRYPTED_FAVORITE },
 	otp: { valid: Validate.otpSecret, error: ErrorCode.INVALID_OTP_SECRET },
 	kind: { valid: (value: string) => (entryKinds as readonly string[]).includes(value), error: ErrorCode.INVALID_ENTRY_KIND },
-	data: { valid: (value: string) => typeof value === "string" && value.length <= MAX_ENTRY_DATA, error: ErrorCode.INVALID_ENTRY_DATA },
+	data: { valid: Validate.entryData, error: ErrorCode.INVALID_ENTRY_DATA },
 };
 
 /**

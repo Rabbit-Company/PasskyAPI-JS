@@ -1,9 +1,9 @@
-import Ed25519 from "@rabbit-company/ed25519";
 import XWing from "@rabbit-company/x-wing";
 import XChaCha20Poly1305 from "@rabbit-company/xchacha20/poly1305";
 
 import type { VaultKey } from "../vault.ts";
 import { digest, equalBytes, fromBase64, fromBase64Url, toBase64, toBase64Url, transcript } from "./bytes.ts";
+import { SIGNING_KEY_LENGTH, generateSigningKeys, hybridSign, hybridVerify, signingPublicKey } from "./signing.ts";
 
 /** Stable codes of {@link SharingError}. */
 export type SharingErrorCode =
@@ -38,11 +38,11 @@ export class SharingError extends Error {
 
 /** The public part of a sharing identity, as the server stores and hands it out. */
 export interface IdentityBundle {
-	/** Protocol version. */
-	version: 1;
+	/** Protocol version. Version 1 used Ed25519 alone and is no longer accepted. */
+	version: 2;
 	/** Owner of the identity, in lower case. */
 	username: string;
-	/** Ed25519 public key in base64. */
+	/** Hybrid Ed25519 + ML-DSA-87 public key in base64. */
 	signingKey: string;
 	/** X-Wing public key in base64. */
 	encryptionKey: string;
@@ -52,7 +52,7 @@ export interface IdentityBundle {
 export interface IdentityRecord {
 	/** The public keys. */
 	bundle: IdentityBundle;
-	/** Ed25519 signature of the bundle by its own signing key, in base64. */
+	/** Hybrid Ed25519 + ML-DSA-87 signature of the bundle by its own signing key, in base64. */
 	signature: string;
 	/** The secret keys, encrypted with the owner's vault key. Readable only by the owner. */
 	secrets: string;
@@ -62,7 +62,7 @@ export interface IdentityRecord {
 export interface Contact {
 	/** Username in lower case. */
 	username: string;
-	/** Ed25519 public key. */
+	/** Hybrid Ed25519 + ML-DSA-87 public key. */
 	signingKey: Uint8Array;
 	/** X-Wing public key. */
 	encryptionKey: Uint8Array;
@@ -70,7 +70,7 @@ export interface Contact {
 
 /** Your own sharing identity with its secret keys. Keep it in memory only. */
 export interface Identity extends Contact {
-	/** Ed25519 secret key. */
+	/** Hybrid Ed25519 + ML-DSA-87 secret key. */
 	signingSecret: Uint8Array;
 	/** X-Wing secret key. */
 	encryptionSecret: Uint8Array;
@@ -79,7 +79,7 @@ export interface Identity extends Contact {
 const USERNAME = /^[a-z0-9._]{6,30}$/;
 
 function bundleMessage(bundle: IdentityBundle): Uint8Array {
-	return transcript("passky-identity-v1", bundle.version, bundle.username, fromBase64(bundle.signingKey), fromBase64(bundle.encryptionKey));
+	return transcript("passky-identity-v2", bundle.version, bundle.username, fromBase64(bundle.signingKey), fromBase64(bundle.encryptionKey));
 }
 
 function secretsData(username: string): string {
@@ -92,7 +92,7 @@ function modernKey(vaultKey: VaultKey): Uint8Array {
 }
 
 /**
- * Creates a new sharing identity for an account: an Ed25519 signing key and an X-Wing encryption key.
+ * Creates a new sharing identity for an account: a hybrid Ed25519 + ML-DSA-87 signing key and an X-Wing encryption key.
  *
  * @param username - The account's username.
  * @param vaultKey - The account's vault key. Legacy keys are refused, upgrade the account first.
@@ -102,10 +102,10 @@ function modernKey(vaultKey: VaultKey): Uint8Array {
 export async function createIdentity(username: string, vaultKey: VaultKey): Promise<{ identity: Identity; record: IdentityRecord }> {
 	const key = modernKey(vaultKey);
 	const name = username.toLowerCase();
-	const signing = await Ed25519.generateKeyPair();
+	const signing = await generateSigningKeys();
 	const encryption = await XWing.generateKeyPair();
-	const bundle: IdentityBundle = { version: 1, username: name, signingKey: toBase64(signing.publicKey), encryptionKey: toBase64(encryption.publicKey) };
-	const signature = toBase64(await Ed25519.sign(bundleMessage(bundle), signing.secretKey));
+	const bundle: IdentityBundle = { version: 2, username: name, signingKey: toBase64(signing.publicKey), encryptionKey: toBase64(encryption.publicKey) };
+	const signature = toBase64(await hybridSign(bundleMessage(bundle), signing.secretKey));
 	const secrets = await XChaCha20Poly1305.encrypt(
 		JSON.stringify({ signing: toBase64(signing.secretKey), encryption: toBase64(encryption.secretKey) }),
 		key,
@@ -136,7 +136,7 @@ export async function createIdentity(username: string, vaultKey: VaultKey): Prom
 export async function readContact(record: Pick<IdentityRecord, "bundle" | "signature">, username: string): Promise<Contact> {
 	const invalid = () => new SharingError("INVALID_IDENTITY", "The server sent an invalid identity.");
 	const bundle = record?.bundle;
-	if (!bundle || bundle.version !== 1 || bundle.username !== username.toLowerCase() || !USERNAME.test(bundle.username)) throw invalid();
+	if (!bundle || bundle.version !== 2 || bundle.username !== username.toLowerCase() || !USERNAME.test(bundle.username)) throw invalid();
 
 	let signingKey: Uint8Array;
 	let encryptionKey: Uint8Array;
@@ -148,8 +148,8 @@ export async function readContact(record: Pick<IdentityRecord, "bundle" | "signa
 	} catch {
 		throw invalid();
 	}
-	if (signingKey.length !== Ed25519.PUBLIC_KEY_LENGTH || encryptionKey.length !== XWing.PUBLIC_KEY_LENGTH) throw invalid();
-	if (!(await Ed25519.verify(signature, bundleMessage(bundle), signingKey))) throw invalid();
+	if (signingKey.length !== SIGNING_KEY_LENGTH || encryptionKey.length !== XWing.PUBLIC_KEY_LENGTH) throw invalid();
+	if (!(await hybridVerify(signature, bundleMessage(bundle), signingKey))) throw invalid();
 
 	return { username: bundle.username, signingKey, encryptionKey };
 }
@@ -175,10 +175,16 @@ export async function openIdentity(record: IdentityRecord, username: string, vau
 		throw invalid();
 	}
 
-	const signingSecret = fromBase64(secrets.signing);
-	const encryptionSecret = fromBase64(secrets.encryption);
-	if (!equalBytes(await Ed25519.publicKey(signingSecret), contact.signingKey) || !equalBytes(await XWing.publicKey(encryptionSecret), contact.encryptionKey))
+	let signingSecret: Uint8Array;
+	let encryptionSecret: Uint8Array;
+	try {
+		signingSecret = fromBase64(secrets.signing);
+		encryptionSecret = fromBase64(secrets.encryption);
+		if (!equalBytes(await signingPublicKey(signingSecret), contact.signingKey) || !equalBytes(await XWing.publicKey(encryptionSecret), contact.encryptionKey))
+			throw invalid();
+	} catch {
 		throw invalid();
+	}
 
 	return { ...contact, signingSecret, encryptionSecret };
 }
@@ -190,7 +196,7 @@ export async function openIdentity(record: IdentityRecord, username: string, vau
  * @returns The fingerprint.
  */
 export function fingerprint(contact: Pick<Contact, "username" | "signingKey">): Uint8Array {
-	return digest(transcript("passky-contact-v1", contact.username, contact.signingKey));
+	return digest(transcript("passky-contact-v2", contact.username, contact.signingKey));
 }
 
 /**
@@ -239,7 +245,7 @@ export function matchesContactCode(contact: Pick<Contact, "username" | "signingK
  * @returns A `passky-contact:` string with the username and the full fingerprint.
  */
 export function contactQr(contact: Pick<Contact, "username" | "signingKey">): string {
-	return `passky-contact:1:${contact.username}:${toBase64Url(fingerprint(contact))}`;
+	return `passky-contact:2:${contact.username}:${toBase64Url(fingerprint(contact))}`;
 }
 
 /**
@@ -250,7 +256,7 @@ export function contactQr(contact: Pick<Contact, "username" | "signingKey">): st
  * @returns `true` when the username and the full fingerprint match.
  */
 export function matchesContactQr(contact: Pick<Contact, "username" | "signingKey">, qr: string): boolean {
-	const match = /^passky-contact:1:([a-z0-9._]{6,30}):([A-Za-z0-9_-]{43})$/.exec(qr.trim());
+	const match = /^passky-contact:2:([a-z0-9._]{6,30}):([A-Za-z0-9_-]{43})$/.exec(qr.trim());
 	if (!match || match[1] !== contact.username) return false;
 
 	try {
@@ -267,5 +273,5 @@ export function matchesContactQr(contact: Pick<Contact, "username" | "signingKey
  * @returns The username, or `null` when it is not a Passky contact code.
  */
 export function contactQrUsername(qr: string): string | null {
-	return /^passky-contact:1:([a-z0-9._]{6,30}):[A-Za-z0-9_-]{43}$/.exec(qr.trim())?.[1] ?? null;
+	return /^passky-contact:2:([a-z0-9._]{6,30}):[A-Za-z0-9_-]{43}$/.exec(qr.trim())?.[1] ?? null;
 }

@@ -103,9 +103,33 @@ Every entry has nine fields, and all of them are encrypted on the device:
 | `favorite` | Favorite flag                                                                      |
 | `otp`      | Two factor secret or `otpauth://` URI                                              |
 | `kind`     | `login`, `ssh-key`, `pgp-key`, `passkey`, `note` or `card`                         |
-| `data`     | Content that depends on `kind`, such as a key pair or card, up to 32768 characters |
+| `data`     | Content that depends on `kind`, such as a key pair or card, up to 65536 characters |
 
-`emptyEntry` creates a login with every field empty and `validateEntry` checks the fields before they are encrypted. Servers older than 10 only store the website, username, password and note, and `getKdf` reports `entryFields: false` for them so clients can hide the rest.
+`emptyEntry` creates a login with every field empty and `validateEntry` checks the fields before they are encrypted. Besides the character limits, it checks that each field still fits once encrypted: letters with accents, other alphabets and emoji take 2 to 4 bytes each, so such text holds fewer characters. `Validate.byteLimits` lists the limit of each field in UTF-8 bytes. Servers older than 10 only store the website, username, password and note, and `getKdf` reports `entryFields: false` for them so clients can hide the rest.
+
+## Vault index
+
+The [Passky security whitepaper](https://github.com/Rabbit-Company/Passky-Server/blob/main/docs/security.md) describes the vault index, sharing and key derivation for people who use Passky.
+
+With Passky Server 10.1 every vault has an index: a 16 byte BLAKE2b hash of each encrypted entry with its three times, plus a revision that grows with every change, all encrypted with the vault key. `PasskySession` keeps it up to date with every change, so a server can not drop an entry, bring back an older copy of one or roll the whole vault back without the device noticing.
+
+```ts
+const knownRevision = Number(localStorage.getItem("vault-revision") ?? 0);
+const vault = await session.passwords({ knownRevision });
+localStorage.setItem("vault-revision", String(session.vaultRevision));
+
+if (!vaultIsIntact(vault.integrity)) {
+	// vault.integrity: { older, missing, unexpected (entry ids), damaged }
+	// Ask the person. To keep the vault as the server has it:
+	localStorage.setItem("vault-revision", String(await session.acceptVault()));
+}
+```
+
+- Store `session.vaultRevision` on the device after loading and after every change, and pass it back as `knownRevision`. Without it, a rollback to an older vault can not be noticed.
+- The first time a vault without an index is opened, an index is built from the vault as it is.
+- While the vault does not match its index, changes other than deletions fail with `VAULT_CHECK_FAILED`, so nothing is built on top of a vault the person has not reviewed. `acceptVault` protects the vault as it is now with a new index. Only call it after the person agreed.
+- When two devices change the vault at the same moment, the second change is rebuilt on top of the first and sent again. When both changed the same entry, the second fails with `ITEM_CHANGED`.
+- Once an account has an index, older clients can still read the vault but the server refuses their changes with `CLIENT_UPDATE_REQUIRED`.
 
 ## Key derivation
 
@@ -138,7 +162,7 @@ The server replaces every entry and the login in one transaction and signs out a
 
 ## Sharing
 
-Sharing is end-to-end encrypted and needs an upgraded account. Each person sets it up once and shows their contact code, which others compare in person, on a call or through a channel they trust:
+Sharing is end-to-end encrypted, post-quantum and needs an upgraded account. Folder keys are sent with X-Wing (X25519 + ML-KEM-768), and every identity, member list, key and item is signed with both Ed25519 and ML-DSA-87. Each person sets it up once and shows their contact code, which others compare in person, on a call or through a channel they trust:
 
 ```ts
 const sharing = await session.setUpSharing("master password");

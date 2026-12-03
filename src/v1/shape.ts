@@ -94,6 +94,13 @@ export function entries(value: unknown): StoredEncryptedEntry[] {
 	return check<unknown[]>(Array.isArray(list), list).map(entry);
 }
 
+/** The encrypted vault index from `GET /passwords`, `null` when the account has none yet, `undefined` from servers that do not keep one. */
+export function vaultIndex(value: unknown): { data: string; revision: number } | null | undefined {
+	const index = (value as Value)?.index;
+	if (index === undefined) return undefined;
+	return check(index === null || (isObject(index) && isText(index.data) && Number.isSafeInteger(index.revision) && index.revision >= 1), index);
+}
+
 export function securityKey(value: unknown): SecurityKey {
 	const v = value as Value;
 	return check(

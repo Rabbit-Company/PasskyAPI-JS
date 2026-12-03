@@ -344,10 +344,13 @@ describe.skipIf(serverMissing)("passwords", () => {
 
 		const vault = await session.passwords();
 		expect(vault.damaged).toEqual([]);
+		const { createdAt: _a, updatedAt: _b, passwordChangedAt: _c, ...firstFields } = first;
+		const { createdAt: _d, updatedAt: _e, passwordChangedAt: _f, ...secondFields } = second;
 		expect(vault.entries).toMatchObject([
-			{ ...first, folder: "Personal" },
-			{ ...second, password: "Changed-Password-1", folder: "Personal", favorite: true },
+			{ ...firstFields, folder: "Personal", createdAt: first.createdAt, passwordChangedAt: first.passwordChangedAt },
+			{ ...secondFields, password: "Changed-Password-1", folder: "Personal", favorite: true, createdAt: second.createdAt },
 		]);
+		expect(Date.parse(vault.entries[0]!.updatedAt!)).toBeGreaterThanOrEqual(Date.parse(first.updatedAt!));
 
 		await session.deletePassword(first.id);
 		await failure(session.password(first.id), "NOT_FOUND");

@@ -1,10 +1,10 @@
-import Ed25519 from "@rabbit-company/ed25519";
 import XWing from "@rabbit-company/x-wing";
 import XChaCha20Poly1305 from "@rabbit-company/xchacha20/poly1305";
 
 import { entryFields, type EncryptedEntry, type VaultKey } from "../vault.ts";
 import { digest, equalBytes, fromBase64, randomId, toBase64, transcript } from "./bytes.ts";
 import { SharingError, type Contact, type Identity } from "./identity.ts";
+import { hybridSign, hybridVerify } from "./signing.ts";
 
 /** What a member of a shared folder may do. Owners manage members, editors change items, viewers only read. */
 export type Role = "owner" | "editor" | "viewer";
@@ -13,7 +13,7 @@ export type Role = "owner" | "editor" | "viewer";
 export interface Member {
 	/** Username in lower case. */
 	username: string;
-	/** The member's Ed25519 public key in base64, as the owner verified it. */
+	/** The member's hybrid Ed25519 + ML-DSA-87 public key in base64, as the owner verified it. */
 	signingKey: string;
 	/** What the member may do. */
 	role: Role;
@@ -21,8 +21,8 @@ export interface Member {
 
 /** The member list of a shared folder, signed by its owner. */
 export interface Manifest {
-	/** Protocol version. */
-	version: 1;
+	/** Protocol version. Version 1 used Ed25519 alone and is no longer accepted. */
+	version: 2;
 	/** Random id chosen by the owner's device. */
 	folderId: string;
 	/** Grows by one with every change, so an older list can be refused. */
@@ -41,7 +41,7 @@ export interface Manifest {
 export interface SignedManifest {
 	/** The member list. */
 	manifest: Manifest;
-	/** The owner's Ed25519 signature in base64. */
+	/** The owner's hybrid Ed25519 + ML-DSA-87 signature in base64. */
 	signature: string;
 }
 
@@ -59,7 +59,7 @@ export interface Grant {
 	ciphertext: string;
 	/** The folder key, encrypted with the key derived from the X-Wing secret. */
 	key: string;
-	/** The sender's Ed25519 signature in base64. */
+	/** The sender's hybrid Ed25519 + ML-DSA-87 signature in base64. */
 	signature: string;
 }
 
@@ -77,7 +77,7 @@ export interface SignedItem {
 	author: string;
 	/** The encrypted fields, in the normal item format under the folder key. */
 	entry: EncryptedEntry;
-	/** The author's Ed25519 signature in base64. */
+	/** The author's hybrid Ed25519 + ML-DSA-87 signature in base64. */
 	signature: string;
 }
 
@@ -105,7 +105,7 @@ const FOLDER_ID = /^[A-Za-z0-9_-]{22}$/;
 function manifestMessage(manifest: Manifest): Uint8Array {
 	const members = manifest.members.flatMap((member) => [member.username, fromBase64(member.signingKey), member.role]);
 	return transcript(
-		"passky-manifest-v1",
+		"passky-manifest-v2",
 		manifest.version,
 		manifest.folderId,
 		manifest.revision,
@@ -118,15 +118,15 @@ function manifestMessage(manifest: Manifest): Uint8Array {
 }
 
 function grantLabel(grant: Pick<Grant, "folderId" | "epoch" | "recipient" | "sender">): string {
-	return `passky-grant:${grant.folderId}:${grant.epoch}:${grant.recipient}:${grant.sender}`;
+	return `passky-grant-v2:${grant.folderId}:${grant.epoch}:${grant.recipient}:${grant.sender}`;
 }
 
 function grantMessage(grant: Omit<Grant, "signature">): Uint8Array {
-	return transcript("passky-grant-v1", grant.folderId, grant.epoch, grant.recipient, grant.sender, fromBase64(grant.ciphertext), grant.key);
+	return transcript("passky-grant-v2", grant.folderId, grant.epoch, grant.recipient, grant.sender, fromBase64(grant.ciphertext), grant.key);
 }
 
 function itemMessage(item: Omit<SignedItem, "signature">): Uint8Array {
-	return transcript("passky-item-v1", item.uid, item.folderId, item.epoch, item.revision, item.author, ...entryFields.map((field) => item.entry[field] ?? ""));
+	return transcript("passky-item-v2", item.uid, item.folderId, item.epoch, item.revision, item.author, ...entryFields.map((field) => item.entry[field] ?? ""));
 }
 
 /**
@@ -136,7 +136,7 @@ function itemMessage(item: Omit<SignedItem, "signature">): Uint8Array {
  * @returns The hash in base64.
  */
 export function manifestHash(signed: SignedManifest): string {
-	return toBase64(digest(transcript("passky-manifest-hash-v1", manifestMessage(signed.manifest), fromBase64(signed.signature))));
+	return toBase64(digest(transcript("passky-manifest-hash-v2", manifestMessage(signed.manifest), fromBase64(signed.signature))));
 }
 
 /**
@@ -150,7 +150,7 @@ export function folderVaultKey(key: Uint8Array): VaultKey {
 }
 
 async function sign(identity: Identity, message: Uint8Array): Promise<string> {
-	return toBase64(await Ed25519.sign(message, identity.signingSecret));
+	return toBase64(await hybridSign(message, identity.signingSecret));
 }
 
 async function signManifest(owner: Identity, manifest: Manifest): Promise<SignedManifest> {
@@ -171,7 +171,7 @@ async function signManifest(owner: Identity, manifest: Manifest): Promise<Signed
 export async function grantKey(sender: Identity, recipient: Contact, folderId: string, epoch: number, key: Uint8Array): Promise<Grant> {
 	const { ciphertext, sharedSecret } = await XWing.encapsulate(recipient.encryptionKey);
 	const base = { folderId, epoch, recipient: recipient.username, sender: sender.username };
-	const wrapping = digest(transcript("passky-grant-key-v1", grantLabel(base), ciphertext), sharedSecret);
+	const wrapping = digest(transcript("passky-grant-key-v2", grantLabel(base), ciphertext), sharedSecret);
 	sharedSecret.fill(0);
 
 	const unsigned = { ...base, ciphertext: toBase64(ciphertext), key: await XChaCha20Poly1305.encrypt(toBase64(key), wrapping, grantLabel(base)) };
@@ -197,11 +197,11 @@ export async function openGrant(grant: Grant, me: Identity, sender: Contact, exp
 
 	try {
 		const { signature, ...unsigned } = grant;
-		if (!(await Ed25519.verify(fromBase64(signature), grantMessage(unsigned), sender.signingKey))) throw invalid();
+		if (!(await hybridVerify(fromBase64(signature), grantMessage(unsigned), sender.signingKey))) throw invalid();
 
 		const ciphertext = fromBase64(grant.ciphertext);
 		const sharedSecret = await XWing.decapsulate(ciphertext, me.encryptionSecret);
-		const wrapping = digest(transcript("passky-grant-key-v1", grantLabel(grant), ciphertext), sharedSecret);
+		const wrapping = digest(transcript("passky-grant-key-v2", grantLabel(grant), ciphertext), sharedSecret);
 		sharedSecret.fill(0);
 
 		const key = fromBase64(await XChaCha20Poly1305.decrypt(grant.key, wrapping, grantLabel(grant)));
@@ -229,7 +229,7 @@ export async function createFolder(owner: Identity, invitees: Invitee[]): Promis
 		{ username: owner.username, signingKey: toBase64(owner.signingKey), role: "owner" },
 		...invitees.map(({ contact, role }) => ({ username: contact.username, signingKey: toBase64(contact.signingKey), role })),
 	];
-	const manifest = await signManifest(owner, { version: 1, folderId, revision: 1, epoch: 1, owner: owner.username, members, previous: null });
+	const manifest = await signManifest(owner, { version: 2, folderId, revision: 1, epoch: 1, owner: owner.username, members, previous: null });
 	checkMembers(manifest.manifest);
 
 	const grants = [
@@ -270,7 +270,7 @@ export async function changeMembers(
 		...invitees.map(({ contact, role }) => ({ username: contact.username, signingKey: toBase64(contact.signingKey), role })),
 	];
 	const manifest = await signManifest(owner, {
-		version: 1,
+		version: 2,
 		folderId: previous.folderId,
 		revision: previous.revision + 1,
 		epoch,
@@ -292,7 +292,7 @@ export async function changeMembers(
 function checkMembers(manifest: Manifest): void {
 	const invalid = () => new SharingError("INVALID_MANIFEST", "The member list is invalid.");
 	if (
-		manifest.version !== 1 ||
+		manifest.version !== 2 ||
 		!FOLDER_ID.test(manifest.folderId) ||
 		!Number.isSafeInteger(manifest.revision) ||
 		manifest.revision < 1 ||
@@ -336,7 +336,7 @@ export async function verifyManifest(
 	try {
 		valid =
 			equalBytes(fromBase64(ownerMember.signingKey), owner.signingKey) &&
-			(await Ed25519.verify(fromBase64(signed.signature), manifestMessage(manifest), owner.signingKey));
+			(await hybridVerify(fromBase64(signed.signature), manifestMessage(manifest), owner.signingKey));
 	} catch {
 		valid = false;
 	}
@@ -383,7 +383,7 @@ export async function verifyItem(item: SignedItem, manifest: Manifest, known: { 
 
 	try {
 		const { signature, ...unsigned } = item;
-		if (!(await Ed25519.verify(fromBase64(signature), itemMessage(unsigned), fromBase64(author.signingKey)))) throw invalid();
+		if (!(await hybridVerify(fromBase64(signature), itemMessage(unsigned), fromBase64(author.signingKey)))) throw invalid();
 	} catch {
 		throw invalid();
 	}

@@ -208,7 +208,7 @@ describe("xchacha20poly1305 entries hide lengths", () => {
 			folder: "f".repeat(64),
 			otp: "o".repeat(256),
 			kind: "note",
-			data: "d".repeat(32_768),
+			data: "d".repeat(65_536),
 		});
 
 		expect(await decryptEntry(await encryptEntry(longest, vaultKey), vaultKey)).toEqual(longest);
@@ -271,10 +271,44 @@ describe("validateEntry", () => {
 		).toBeNull();
 	});
 
-	test("rejects text that becomes too long once encrypted", async () => {
-		await expectCode(encryptEntry({ ...entry, website: "🔑".repeat(50) }, modernKey()), ErrorCode.INVALID_ENCRYPTED_WEBSITE);
-		await expectCode(encryptEntry({ ...entry, password: "日".repeat(100) }, legacyKey), ErrorCode.INVALID_ENCRYPTED_PASSWORD);
-		await expectCode(encryptEntry({ ...entry, folder: "日".repeat(64) }, legacyKey), ErrorCode.INVALID_ENCRYPTED_FOLDER);
+	test.each([
+		[{ website: "🔑".repeat(38) }, ErrorCode.INVALID_WEBSITE],
+		[{ username: "日".repeat(50) }, ErrorCode.INVALID_ENTRY_USERNAME],
+		[{ password: "ж".repeat(74) + "a" }, ErrorCode.INVALID_ENTRY_PASSWORD],
+		[{ password: "日".repeat(100) }, ErrorCode.INVALID_ENTRY_PASSWORD],
+		[{ message: "ж".repeat(3730) }, ErrorCode.INVALID_ENTRY_MESSAGE],
+		[{ folder: "日".repeat(50) }, ErrorCode.INVALID_FOLDER],
+		[{ otp: "日".repeat(243) }, ErrorCode.INVALID_OTP_SECRET],
+		[{ data: "ж".repeat(52_480) }, ErrorCode.INVALID_ENTRY_DATA],
+	] as [Partial<Entry>, ErrorCode][])("rejects text within the character limit that is too long once encrypted: %p", async (changes, code) => {
+		const invalid = { ...entry, ...changes };
+
+		expect(validateEntry(invalid)).toBe(code);
+		await expectCode(encryptEntry(invalid, modernKey()), code);
+		await expectCode(encryptEntry(invalid, legacyKey), code);
+	});
+
+	const fullest = emptyEntry({
+		website: "🔑".repeat(37),
+		username: "日".repeat(49) + "a",
+		password: "ж".repeat(74),
+		message: "ж".repeat(3729) + "a",
+		folder: "日".repeat(49) + "a",
+		otp: "日".repeat(242) + "a",
+		data: "ж".repeat(52_479) + "a",
+	});
+
+	test("stores every field at its byte limit", async () => {
+		const key = modernKey();
+
+		expect(validateEntry(fullest)).toBeNull();
+		expect(await decryptEntry(await encryptEntry(fullest, key), key)).toEqual(fullest);
+	});
+
+	test.each(["website", "username", "password", "message", "folder", "otp"] as const)("the legacy format also stores %s at its byte limit", async (field) => {
+		const stored = await encryptEntry({ ...entry, [field]: fullest[field] }, legacyKey);
+
+		expect((await decryptEntry(stored, legacyKey))[field]).toBe(fullest[field]);
 	});
 });
 
@@ -365,15 +399,15 @@ describe("items that are not logins", () => {
 
 	test("refuse unknown types and oversized content", () => {
 		expect(validateEntry({ ...sshKey, kind: "credit-card" as never })).toBe(ErrorCode.INVALID_ENTRY_KIND);
-		expect(validateEntry({ ...sshKey, data: "x".repeat(32_769) })).toBe(ErrorCode.INVALID_ENTRY_DATA);
-		expect(validateEntry({ ...sshKey, data: "x".repeat(32_768) })).toBeNull();
+		expect(validateEntry({ ...sshKey, data: "x".repeat(65_537) })).toBe(ErrorCode.INVALID_ENTRY_DATA);
+		expect(validateEntry({ ...sshKey, data: "x".repeat(65_536) })).toBeNull();
 	});
 
-	test("fit 32768 characters of content within the server limit with either cipher", async () => {
-		const big = { ...sshKey, data: "x".repeat(32_768) };
+	test("fit 65536 characters of content within the server limit with either cipher", async () => {
+		const big = { ...sshKey, data: "x".repeat(65_536) };
 
-		expect((await encryptEntry(big, modernKey())).data.length).toBeLessThanOrEqual(70_000);
-		expect((await encryptEntry(big, legacyKey)).data.length).toBeLessThanOrEqual(70_000);
+		expect((await encryptEntry(big, modernKey())).data.length).toBeLessThanOrEqual(140_000);
+		expect((await encryptEntry(big, legacyKey)).data.length).toBeLessThanOrEqual(140_000);
 	});
 
 	test("read legacy rows from older servers and clients as logins", async () => {

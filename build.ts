@@ -19,7 +19,7 @@ const moduleBuild = await Bun.build({
 	minify: true,
 	banner: `/**
 *
-*	PasskyAPI-JS 10.0.0
+*	PasskyAPI-JS 10.2.0
 * https://github.com/Rabbit-Company/PasskyAPI-JS
 *
 */`,

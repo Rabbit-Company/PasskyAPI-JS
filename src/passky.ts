@@ -66,7 +66,17 @@ export {
 } from "./vault.ts";
 export { Passky, type Registration, type SignIn, type SignInOptions } from "./v1/client.ts";
 export { PasskyApiError } from "./v1/errors.ts";
-export { PasskySession, SecondFactorChallenge, type EntryChange, type SessionSnapshot, type StoredVaultKey, type Vault } from "./v1/session.ts";
+export {
+	PasskySession,
+	SecondFactorChallenge,
+	vaultIsIntact,
+	type EntryChange,
+	type SessionSnapshot,
+	type StoredVaultKey,
+	type Vault,
+	type VaultIntegrity,
+} from "./v1/session.ts";
+export { compareVault, itemHash, openIndex, sealIndex, type VaultCheck, type VaultIndex } from "./vault-index.ts";
 export type {
 	AccountDetails,
 	SecondFactor,

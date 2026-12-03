@@ -145,7 +145,7 @@ export declare const entryKinds: readonly [
 /** The type of an item: a login, SSH key, PGP key, passkey, secure note or payment card. */
 export type EntryKind = (typeof entryKinds)[number];
 /** Most characters the `data` field of an item may hold before encryption. */
-export declare const MAX_ENTRY_DATA = 32768;
+export declare const MAX_ENTRY_DATA = 65536;
 /** A decrypted vault item. Create one with {@link emptyEntry}. */
 export interface Entry {
 	/** Website for logins, or the title of other items. */
@@ -643,6 +643,19 @@ export declare class PasskyServer {
  */
 export declare namespace Validate {
 	/**
+	 * The most UTF-8 bytes each item field holds once encrypted and padded. Letters such as č or ж take 2 bytes and many
+	 * emoji 4, so a value within the character limit can still be too long to store.
+	 */
+	const byteLimits: {
+		readonly website: 148;
+		readonly username: 148;
+		readonly password: 148;
+		readonly message: 7459;
+		readonly folder: 148;
+		readonly otpSecret: 727;
+		readonly entryData: 104959;
+	};
+	/**
 	 * Parses a server address. Only `http` and `https` URLs without credentials, query or fragment are accepted.
 	 *
 	 * @param value - The address the user entered.
@@ -661,18 +674,20 @@ export declare namespace Validate {
 	function otp(otp: string): boolean;
 	/** Checks a legacy API session token: 64 letters or digits. */
 	function token(token: string): boolean;
-	/** Checks a website or item title: 2 to 100 characters. */
+	/** Checks a website or item title: 2 to 100 characters and at most 148 bytes as UTF-8. */
 	function website(website: string): boolean;
-	/** Checks the username stored in a login: 2 to 100 characters. */
+	/** Checks the username stored in a login: 2 to 100 characters and at most 148 bytes as UTF-8. */
 	function username(username: string): boolean;
-	/** Checks the password stored in a login: 2 to 100 characters. */
+	/** Checks the password stored in a login: 2 to 100 characters and at most 148 bytes as UTF-8. */
 	function password(password: string): boolean;
-	/** Checks a note: at most 5000 characters. */
+	/** Checks a note: at most 5000 characters and 7459 bytes as UTF-8. */
 	function message(message: string): boolean;
-	/** Checks a folder name: at most 64 characters without line breaks or other control characters. */
+	/** Checks a folder name: at most 64 characters and 148 bytes as UTF-8, without line breaks or other control characters. */
 	function folder(folder: string): boolean;
-	/** Checks a stored two factor secret or `otpauth://` URI: at most 256 characters without control characters. */
+	/** Checks a stored two factor secret or `otpauth://` URI: at most 256 characters and 727 bytes as UTF-8, without control characters. */
 	function otpSecret(secret: string): boolean;
+	/** Checks the content of an item that is not a login, such as a key pair or card: at most 65536 characters and 104959 bytes as UTF-8. */
+	function entryData(data: string): boolean;
 	/** Checks a stored item id: a positive safe integer. */
 	function passwordId(id: unknown): id is number;
 	/** Checks a YubiKey OTP: 44 modhex characters. */
@@ -702,11 +717,11 @@ export declare class SharingError extends Error {
 }
 /** The public part of a sharing identity, as the server stores and hands it out. */
 export interface IdentityBundle {
-	/** Protocol version. */
-	version: 1;
+	/** Protocol version. Version 1 used Ed25519 alone and is no longer accepted. */
+	version: 2;
 	/** Owner of the identity, in lower case. */
 	username: string;
-	/** Ed25519 public key in base64. */
+	/** Hybrid Ed25519 + ML-DSA-87 public key in base64. */
 	signingKey: string;
 	/** X-Wing public key in base64. */
 	encryptionKey: string;
@@ -715,7 +730,7 @@ export interface IdentityBundle {
 export interface IdentityRecord {
 	/** The public keys. */
 	bundle: IdentityBundle;
-	/** Ed25519 signature of the bundle by its own signing key, in base64. */
+	/** Hybrid Ed25519 + ML-DSA-87 signature of the bundle by its own signing key, in base64. */
 	signature: string;
 	/** The secret keys, encrypted with the owner's vault key. Readable only by the owner. */
 	secrets: string;
@@ -724,20 +739,20 @@ export interface IdentityRecord {
 export interface Contact {
 	/** Username in lower case. */
 	username: string;
-	/** Ed25519 public key. */
+	/** Hybrid Ed25519 + ML-DSA-87 public key. */
 	signingKey: Uint8Array;
 	/** X-Wing public key. */
 	encryptionKey: Uint8Array;
 }
 /** Your own sharing identity with its secret keys. Keep it in memory only. */
 export interface Identity extends Contact {
-	/** Ed25519 secret key. */
+	/** Hybrid Ed25519 + ML-DSA-87 secret key. */
 	signingSecret: Uint8Array;
 	/** X-Wing secret key. */
 	encryptionSecret: Uint8Array;
 }
 /**
- * Creates a new sharing identity for an account: an Ed25519 signing key and an X-Wing encryption key.
+ * Creates a new sharing identity for an account: a hybrid Ed25519 + ML-DSA-87 signing key and an X-Wing encryption key.
  *
  * @param username - The account's username.
  * @param vaultKey - The account's vault key. Legacy keys are refused, upgrade the account first.
@@ -827,15 +842,15 @@ export type Role = "owner" | "editor" | "viewer";
 export interface Member {
 	/** Username in lower case. */
 	username: string;
-	/** The member's Ed25519 public key in base64, as the owner verified it. */
+	/** The member's hybrid Ed25519 + ML-DSA-87 public key in base64, as the owner verified it. */
 	signingKey: string;
 	/** What the member may do. */
 	role: Role;
 }
 /** The member list of a shared folder, signed by its owner. */
 export interface Manifest {
-	/** Protocol version. */
-	version: 1;
+	/** Protocol version. Version 1 used Ed25519 alone and is no longer accepted. */
+	version: 2;
 	/** Random id chosen by the owner's device. */
 	folderId: string;
 	/** Grows by one with every change, so an older list can be refused. */
@@ -853,7 +868,7 @@ export interface Manifest {
 export interface SignedManifest {
 	/** The member list. */
 	manifest: Manifest;
-	/** The owner's Ed25519 signature in base64. */
+	/** The owner's hybrid Ed25519 + ML-DSA-87 signature in base64. */
 	signature: string;
 }
 /** A folder key encrypted for one member with X-Wing and signed by the sender. */
@@ -870,7 +885,7 @@ export interface Grant {
 	ciphertext: string;
 	/** The folder key, encrypted with the key derived from the X-Wing secret. */
 	key: string;
-	/** The sender's Ed25519 signature in base64. */
+	/** The sender's hybrid Ed25519 + ML-DSA-87 signature in base64. */
 	signature: string;
 }
 /** A shared item: its encrypted fields, who wrote it and their signature. */
@@ -887,7 +902,7 @@ export interface SignedItem {
 	author: string;
 	/** The encrypted fields, in the normal item format under the folder key. */
 	entry: EncryptedEntry;
-	/** The author's Ed25519 signature in base64. */
+	/** The author's hybrid Ed25519 + ML-DSA-87 signature in base64. */
 	signature: string;
 }
 /** Someone to add to a folder: a verified contact and their role. */
@@ -1046,7 +1061,7 @@ export interface FolderState {
 }
 /** What this account remembers between sessions: verified contacts and the last versions it saw. */
 export interface SharingState {
-	/** Verified contacts: username to Ed25519 public key in base64. */
+	/** Verified contacts: username to hybrid Ed25519 + ML-DSA-87 public key in base64. */
 	contacts: Record<string, string>;
 	/** The last member list and item revisions seen in each folder. */
 	folders: Record<string, FolderState>;
@@ -1131,6 +1146,11 @@ export declare class SharingClient {
 	get contactCode(): string;
 	/** Your contact QR text, for people who scan it to verify you. */
 	get contactQr(): string;
+	/**
+	 * Identifies your sharing identity: its full fingerprint in base64url. Remember it together with {@link revision}, so
+	 * a new identity after setting up sharing again is not mistaken for a rollback.
+	 */
+	get identityId(): string;
 	/** The revision of the stored sharing state. Remember it and pass it to {@link PasskySession.sharing} to detect a rollback. */
 	get revision(): number;
 	/** Usernames you verified, in alphabetical order. */
@@ -1339,10 +1359,36 @@ export type SecurityKeyCreator = (options: CreationOptionsJSON) => Promise<Regis
 export type EntryChange = {
 	id: number;
 } & Partial<Entry>;
+/**
+ * What this device found when it checked the vault against its encrypted index. A server that hides items, brings back
+ * an older version of the vault or changes an item shows up here. A vault restored from a backup does too, because
+ * changes made after the backup are gone.
+ */
+export interface VaultIntegrity {
+	/** The vault's revision on the server. 0 when the server keeps no index or the account uses legacy encryption. */
+	revision: number;
+	/** The server's vault is older than the newest one this device saw. */
+	older: boolean;
+	/** How many items the index lists that the server did not send. */
+	missing: number;
+	/** Ids of items the server sent that the index does not list, or lists more than once. */
+	unexpected: number[];
+	/** The index is gone or does not open, although this device saw one before. */
+	damaged: boolean;
+}
+/**
+ * Whether a vault check found nothing wrong.
+ *
+ * @param integrity - The check from {@link PasskySession.passwords}.
+ * @returns `true` when the vault matches its index.
+ */
+export declare function vaultIsIntact(integrity: VaultIntegrity): boolean;
 /** The vault from {@link PasskySession.passwords}. */
 export interface Vault extends DecryptedVault {
 	/** The items as the server sent them, for an offline copy that can be decrypted later with {@link PasskySession.decrypt}. */
 	encrypted: StoredEncryptedEntry[];
+	/** The result of checking the items against the vault index. */
+	integrity: VaultIntegrity;
 }
 export type Opener = (token: string, account: AccountDetails) => PasskySession;
 /** A vault key in a form that can be saved as JSON. Xchacha20poly1305 keys are base64. */
@@ -1371,6 +1417,8 @@ export interface SessionSnapshot {
 		authenticationHash: string;
 		vaultKey: StoredVaultKey;
 	} | null;
+	/** The newest vault index revision the session saw, from {@link PasskySession.vaultRevision}. */
+	vaultRevision?: number;
 }
 /**
  * A sign in that waits for a second factor. Get one from {@link Passky.signIn} or {@link PasskySession.renew}.
@@ -1532,11 +1580,29 @@ export declare class PasskySession {
 	 */
 	refresh(): Promise<AccountDetails>;
 	/**
-	 * Downloads and decrypts the whole vault.
+	 * Downloads and decrypts the whole vault, and checks it against the encrypted vault index. An account without an
+	 * index gets one here, built from the vault as it is now.
 	 *
-	 * @returns Decrypted items, ids of damaged items and the encrypted copy.
+	 * @param options - The newest index revision this device saw before, from {@link PasskySession.vaultRevision}, so a
+	 * vault that is older than that is noticed.
+	 * @returns Decrypted items, ids of damaged items, the encrypted copy and the result of the check.
 	 */
-	passwords(): Promise<Vault>;
+	passwords(options?: {
+		knownRevision?: number;
+	}): Promise<Vault>;
+	/**
+	 * The newest vault index revision this session saw. Save it on the device and pass it to
+	 * {@link PasskySession.passwords} next time, so an older vault on the server is noticed.
+	 */
+	get vaultRevision(): number;
+	/**
+	 * Accepts the vault as the server has it now and protects it with a new index, for example after the server was
+	 * restored from a backup. Only call this after the person agreed, because it also accepts anything a dishonest
+	 * server changed.
+	 *
+	 * @returns The new index revision, to save with {@link PasskySession.vaultRevision}.
+	 */
+	acceptVault(): Promise<number>;
 	/**
 	 * Decrypts items saved earlier, for example an offline copy from {@link PasskySession.passwords}.
 	 *
@@ -1735,12 +1801,15 @@ export declare class PasskySession {
 	/**
 	 * Opens password sharing for this account. Open it again after a master password change.
 	 *
-	 * @param options - The sharing state revision this device saw last, to detect a server that sends an older state.
+	 * @param options - The sharing state revision this device saw last, to detect a server that sends an older state, and
+	 * the {@link SharingClient.identityId} it belonged to. When the identity differs, sharing was set up again (only the
+	 * account owner can do that, because the secret keys must open with the vault key), so the old revision is ignored.
 	 * @returns The sharing client, or `null` when sharing is not set up yet.
 	 * @throws {SharingError} With `ROLLBACK` when the stored state is older than `knownRevision`, or `INVALID_IDENTITY` when it was changed.
 	 */
 	sharing(options?: {
 		knownRevision?: number;
+		knownIdentity?: string;
 	}): Promise<SharingClient | null>;
 	/**
 	 * Stops sharing: removes this account's sharing keys, the folders it owns and its memberships.
@@ -1871,5 +1940,59 @@ export declare class PasskyApiError extends Error {
 	 */
 	constructor(code: string, message: string, status?: number, details?: Record<string, unknown>);
 }
+/**
+ * The vault index lets a device notice when a server hides items, brings back an older version of an item or changes
+ * one. It lists a short hash of every encrypted item, together with a revision that grows with every change, and is
+ * encrypted with the vault key, so only the account owner can read or write it.
+ */
+export interface VaultIndex {
+	/** Grows by one with every change to the vault. */
+	revision: number;
+	/** The hash of every item, from {@link itemHash}. */
+	items: Set<string>;
+}
+/** What a device found when it compared the vault with its index. */
+export interface VaultCheck {
+	/** Items listed in the index that the server did not send. */
+	missing: number;
+	/** Ids of items the server sent that the index does not list. */
+	unexpected: number[];
+}
+/**
+ * The hash of one encrypted item as the server stores it: every encrypted field and its three times. Every encryption
+ * uses a fresh nonce, so two items never share a hash, and any change to a field or a time changes it.
+ *
+ * @param entry - The encrypted item with its times.
+ * @returns 16 bytes in base64.
+ */
+export declare function itemHash(entry: EncryptedEntry & EntryTimes): string;
+/**
+ * Encrypts an index for the server.
+ *
+ * @param index - The revision it will have once saved, and the item hashes.
+ * @param username - The account's username, which the encryption is bound to.
+ * @param key - The vault key.
+ * @returns The encrypted index.
+ */
+export declare function sealIndex(index: VaultIndex, username: string, key: VaultKey): Promise<string>;
+/**
+ * Decrypts an index from the server and checks it.
+ *
+ * @param sealed - The encrypted index.
+ * @param revision - The revision the server says it has. The encrypted one must match it.
+ * @param username - The account's username.
+ * @param key - The vault key.
+ * @returns The index.
+ * @throws {Error} When it does not decrypt, was changed or does not match the revision.
+ */
+export declare function openIndex(sealed: string, revision: number, username: string, key: VaultKey): Promise<VaultIndex>;
+/**
+ * Compares the items from the server with an index.
+ *
+ * @param index - The index.
+ * @param entries - The items the server sent.
+ * @returns Which items are missing and which the index does not know.
+ */
+export declare function compareVault(index: VaultIndex, entries: StoredEncryptedEntry[]): VaultCheck;
 
 export {};

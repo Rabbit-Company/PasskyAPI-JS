@@ -332,8 +332,26 @@ describe.skipIf(serverMissing)("sharing through a malicious server", () => {
 		tamper = (path, method, body) => (method === "GET" && path === "sharing/identity" ? stale : body);
 		try {
 			expect(await code(ana.session.sharing({ knownRevision: revision + 1 }))).toBe("ROLLBACK");
+			expect(await code(ana.session.sharing({ knownRevision: revision + 1, knownIdentity: ana.sharing.identityId }))).toBe("ROLLBACK");
 		} finally {
 			tamper = null;
 		}
+	});
+
+	test("accepts a lower revision after sharing was set up again, but not under the same identity", async () => {
+		const ana = await person("ana");
+		const bob = await person("bob");
+		await verifyEachOther(ana, bob);
+		const before = { knownRevision: ana.sharing.revision, knownIdentity: ana.sharing.identityId };
+		expect(before.knownRevision).toBeGreaterThan(0);
+
+		await ana.session.stopSharing(masterPassword);
+		const again = await ana.session.setUpSharing(masterPassword);
+		expect(again.identityId).not.toBe(before.knownIdentity);
+		expect(again.revision).toBeLessThan(before.knownRevision);
+
+		const opened = await ana.session.sharing(before);
+		expect(opened?.identityId).toBe(again.identityId);
+		expect(await code(ana.session.sharing({ knownRevision: before.knownRevision, knownIdentity: again.identityId }))).toBe("ROLLBACK");
 	});
 });

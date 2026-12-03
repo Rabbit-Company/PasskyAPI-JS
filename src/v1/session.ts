@@ -19,7 +19,9 @@ import {
 	type StoredEncryptedEntry,
 	type StoredEntry,
 } from "../vault.ts";
-import { SharingError, createIdentity, openIdentity } from "../sharing/identity.ts";
+import { toBase64Url } from "../sharing/bytes.ts";
+import { compareVault, itemHash, openIndex, sealIndex, type VaultIndex } from "../vault-index.ts";
+import { SharingError, createIdentity, fingerprint, openIdentity } from "../sharing/identity.ts";
 import { PasskyApiError, invalidInput, translated } from "./errors.ts";
 import { SharingClient, openState, resealSharing, type SharingRequest } from "./sharing.ts";
 import { call, type CallOptions, type Method } from "./http.ts";
@@ -29,11 +31,63 @@ import type { AccountDetails, SecondFactor, SecondFactorMethod, SecurityKey, Sec
 /** Fields to change on one item, identified by its id. */
 export type EntryChange = { id: number } & Partial<Entry>;
 
+/**
+ * What this device found when it checked the vault against its encrypted index. A server that hides items, brings back
+ * an older version of the vault or changes an item shows up here. A vault restored from a backup does too, because
+ * changes made after the backup are gone.
+ */
+export interface VaultIntegrity {
+	/** The vault's revision on the server. 0 when the server keeps no index or the account uses legacy encryption. */
+	revision: number;
+	/** The server's vault is older than the newest one this device saw. */
+	older: boolean;
+	/** How many items the index lists that the server did not send. */
+	missing: number;
+	/** Ids of items the server sent that the index does not list, or lists more than once. */
+	unexpected: number[];
+	/** The index is gone or does not open, although this device saw one before. */
+	damaged: boolean;
+}
+
+/**
+ * Whether a vault check found nothing wrong.
+ *
+ * @param integrity - The check from {@link PasskySession.passwords}.
+ * @returns `true` when the vault matches its index.
+ */
+export function vaultIsIntact(integrity: VaultIntegrity): boolean {
+	return !integrity.older && !integrity.damaged && integrity.missing === 0 && integrity.unexpected.length === 0;
+}
+
 /** The vault from {@link PasskySession.passwords}. */
 export interface Vault extends DecryptedVault {
 	/** The items as the server sent them, for an offline copy that can be decrypted later with {@link PasskySession.decrypt}. */
 	encrypted: StoredEncryptedEntry[];
+	/** The result of checking the items against the vault index. */
+	integrity: VaultIntegrity;
 }
+
+/** The encrypted index sent with a change, and the revision the change was based on. */
+type IndexUpdate = { data: string; revision: number };
+
+/** One change to the vault: how it changes the index, and the request that makes it. */
+interface IndexedChange<T> {
+	items(current: Set<string>): Set<string>;
+	send(index: IndexUpdate | undefined): Promise<T>;
+}
+
+function itemChanged(): PasskyApiError {
+	return new PasskyApiError("ITEM_CHANGED", "This item was changed on another device. Load the vault again and retry.", 409);
+}
+
+function vaultCheckFailed(): PasskyApiError {
+	return new PasskyApiError("VAULT_CHECK_FAILED", "The vault on the server does not match what this device expects. Review it before making changes.", 409);
+}
+
+const now = () => new Date().toISOString();
+
+/** The current time, but never before the item was created, as the server stores it. */
+const notBefore = (createdAt: string) => new Date(Math.max(Date.now(), Date.parse(createdAt))).toISOString();
 
 type Opener = (token: string, account: AccountDetails) => PasskySession;
 
@@ -55,6 +109,8 @@ export interface SessionSnapshot {
 	check: string;
 	/** The keys, or `null` when the session was locked. */
 	keys: { authenticationHash: string; vaultKey: StoredVaultKey } | null;
+	/** The newest vault index revision the session saw, from {@link PasskySession.vaultRevision}. */
+	vaultRevision?: number;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -240,6 +296,16 @@ export class PasskySession {
 	private keys: AccountKeys | null;
 	private check: string;
 	#shown = new Map<number, StoredEncryptedEntry>();
+	/** Whether the server keeps a vault index: unknown until the vault is first loaded. */
+	#indexSupported: boolean | null = null;
+	/** The index as the server holds it, `null` when there is none or it did not open. */
+	#index: VaultIndex | null = null;
+	/** The server's index revision as last seen, also when the index did not open. */
+	#serverRevision = 0;
+	/** The newest index revision this device saw. */
+	#known = 0;
+	/** Whether the last check found the vault as its index describes it. Changes wait until it does. */
+	#intact = true;
 
 	/**
 	 * Creates a session. Use {@link Passky.signIn} or {@link PasskySession.restore} instead.
@@ -288,6 +354,7 @@ export class PasskySession {
 		const session = new PasskySession(base, snapshot.token, account, keys ?? { authenticationHash: "", vaultKey: { format: "legacy", key: "" } });
 		session.check = snapshot.check;
 		session.keys = keys;
+		if (Number.isSafeInteger(snapshot.vaultRevision) && snapshot.vaultRevision! > 0) session.#known = snapshot.vaultRevision!;
 
 		return session;
 	}
@@ -312,6 +379,7 @@ export class PasskySession {
 			account: this.account,
 			check: this.check,
 			keys: keys && vaultKey ? { authenticationHash: keys.authenticationHash, vaultKey } : null,
+			...(this.#known > 0 ? { vaultRevision: this.#known } : {}),
 		};
 	}
 
@@ -452,17 +520,138 @@ export class PasskySession {
 	}
 
 	/**
-	 * Downloads and decrypts the whole vault.
+	 * Downloads and decrypts the whole vault, and checks it against the encrypted vault index. An account without an
+	 * index gets one here, built from the vault as it is now.
 	 *
-	 * @returns Decrypted items, ids of damaged items and the encrypted copy.
+	 * @param options - The newest index revision this device saw before, from {@link PasskySession.vaultRevision}, so a
+	 * vault that is older than that is noticed.
+	 * @returns Decrypted items, ids of damaged items, the encrypted copy and the result of the check.
 	 */
-	async passwords(): Promise<Vault> {
-		const encrypted = shape.entries(await this.#request("GET", "passwords"));
+	async passwords(options: { knownRevision?: number } = {}): Promise<Vault> {
+		if (Number.isSafeInteger(options.knownRevision) && options.knownRevision! > this.#known) this.#known = options.knownRevision!;
+
+		const response = await this.#request("GET", "passwords");
+		const encrypted = shape.entries(response);
+		const stored = shape.vaultIndex(response);
 		const vault = await decryptEntries(encrypted, this.#key().vaultKey);
 
 		this.#shown.clear();
 		this.#remember(encrypted, vault);
-		return { ...vault, encrypted };
+		return { ...vault, encrypted, integrity: await this.#checkIndex(stored, encrypted) };
+	}
+
+	/**
+	 * The newest vault index revision this session saw. Save it on the device and pass it to
+	 * {@link PasskySession.passwords} next time, so an older vault on the server is noticed.
+	 */
+	get vaultRevision(): number {
+		return this.#known;
+	}
+
+	/**
+	 * Accepts the vault as the server has it now and protects it with a new index, for example after the server was
+	 * restored from a backup. Only call this after the person agreed, because it also accepts anything a dishonest
+	 * server changed.
+	 *
+	 * @returns The new index revision, to save with {@link PasskySession.vaultRevision}.
+	 */
+	async acceptVault(): Promise<number> {
+		await this.passwords();
+		if (!this.#indexSupported || this.#key().vaultKey.format !== "xchacha20poly1305") return this.#known;
+
+		await this.#saveIndex(new Set([...this.#shown.values()].map(itemHash)), this.#serverRevision, true);
+		this.#intact = true;
+		return this.#known;
+	}
+
+	async #checkIndex(stored: IndexUpdate | null | undefined, encrypted: StoredEncryptedEntry[]): Promise<VaultIntegrity> {
+		const integrity = await this.#check(stored, encrypted);
+		this.#intact = vaultIsIntact(integrity);
+		return integrity;
+	}
+
+	async #check(stored: IndexUpdate | null | undefined, encrypted: StoredEncryptedEntry[]): Promise<VaultIntegrity> {
+		const key = this.#key().vaultKey;
+		const clean: VaultIntegrity = { revision: 0, older: false, missing: 0, unexpected: [], damaged: false };
+		this.#indexSupported = stored !== undefined;
+		this.#index = null;
+		this.#serverRevision = stored?.revision ?? 0;
+
+		if (stored === undefined || key.format !== "xchacha20poly1305") return clean;
+		if (stored === null) {
+			if (this.#known > 0) return { ...clean, damaged: true };
+			try {
+				await this.#saveIndex(new Set(encrypted.map(itemHash)), 0, false);
+			} catch (error) {
+				// The server has a revision but no index to go with it, so the index was lost.
+				if (error instanceof PasskyApiError && error.code === "VAULT_INDEX_CHANGED") return { ...clean, damaged: true };
+				throw error;
+			}
+			return { ...clean, revision: this.#serverRevision };
+		}
+
+		let index: VaultIndex;
+		try {
+			index = await openIndex(stored.data, stored.revision, this.username, key);
+		} catch {
+			return { ...clean, revision: stored.revision, damaged: true };
+		}
+
+		this.#index = index;
+		const older = index.revision < this.#known;
+		if (!older) this.#known = index.revision;
+		return { ...clean, revision: index.revision, older, ...compareVault(index, encrypted) };
+	}
+
+	async #saveIndex(items: Set<string>, revision: number, replaceKnown: boolean): Promise<void> {
+		const next = revision + 1;
+		const data = await sealIndex({ revision: next, items }, this.username, this.#key().vaultKey);
+		await this.#request("PUT", "passwords/index", { body: { index: { data, revision } } });
+
+		this.#index = { revision: next, items };
+		this.#serverRevision = next;
+		this.#known = replaceKnown ? next : Math.max(this.#known, next);
+	}
+
+	/**
+	 * Makes one change to the vault together with its index. When another device changed the vault first, the vault is
+	 * loaded again and the change is rebuilt on top of it. While the vault does not match its index only deletions go
+	 * through, so the person can remove items they do not recognise.
+	 */
+	async #indexed<T>(prepare: () => Promise<IndexedChange<T> | null>, deletion = false): Promise<T | undefined> {
+		for (let attempt = 0; ; attempt += 1) {
+			if (this.#indexSupported === null) await this.passwords();
+
+			const change = await prepare();
+			if (!change) return undefined;
+			if (!this.#indexSupported || this.#key().vaultKey.format !== "xchacha20poly1305") return change.send(undefined);
+
+			const index = this.#index;
+			if (!index || (!this.#intact && !deletion)) throw vaultCheckFailed();
+
+			const items = change.items(new Set(index.items));
+			const revision = index.revision;
+			const data = await sealIndex({ revision: revision + 1, items }, this.username, this.#key().vaultKey);
+			try {
+				const result = await change.send({ data, revision });
+				this.#index = { revision: revision + 1, items };
+				this.#serverRevision = revision + 1;
+				this.#known = Math.max(this.#known, revision + 1);
+				return result;
+			} catch (error) {
+				if (!(error instanceof PasskyApiError) || error.code !== "VAULT_INDEX_CHANGED" || attempt >= 2) throw error;
+				if (!vaultIsIntact((await this.passwords()).integrity) && !deletion) throw vaultCheckFailed();
+			}
+		}
+	}
+
+	/** Loads an item for a change, and refuses when it changed since the first attempt of that change. */
+	async #base(id: number, first: Map<number, string>): Promise<StoredEncryptedEntry> {
+		const current = await this.#current(id);
+		const hash = itemHash(current);
+		if (first.has(id) && first.get(id) !== hash) throw itemChanged();
+		first.set(id, hash);
+		return current;
 	}
 
 	/**
@@ -500,10 +689,17 @@ export class PasskySession {
 	 */
 	async addPassword(entry: Entry): Promise<StoredEntry> {
 		const sealed = await translated(encryptEntry(entry, this.#key().vaultKey));
-		const { id } = shape.entry(await this.#request("POST", "passwords", { body: sealed }));
+		const time = now();
+		const row = { ...sealed, createdAt: time, updatedAt: time, passwordChangedAt: time };
 
-		this.#shown.set(id, { ...sealed, id });
-		return { ...entry, id };
+		const saved = await this.#indexed(async () => ({
+			items: (items) => items.add(itemHash(row)),
+			send: async (index) => shape.entry(await this.#request("POST", "passwords", { body: index ? { ...row, index } : sealed })),
+		}));
+		const { id } = saved!;
+
+		this.#shown.set(id, { ...row, id });
+		return { ...entry, ...entryTimes(row), id };
 	}
 
 	/**
@@ -514,11 +710,30 @@ export class PasskySession {
 	 * @returns The saved item.
 	 */
 	async updatePassword(id: number, entry: Entry): Promise<StoredEntry> {
+		passwordId(id);
 		const sealed = await translated(encryptEntry(entry, this.#key().vaultKey));
-		await this.#request("PUT", `passwords/${passwordId(id)}`, { body: sealed });
+		const first = new Map<number, string>();
+		let row: StoredEncryptedEntry = { ...sealed, id };
 
-		this.#shown.set(id, { ...sealed, id });
-		return { ...entry, id };
+		await this.#indexed(async () => {
+			const current = await this.#base(id, first);
+			const createdAt = current.createdAt ?? now();
+			const time = notBefore(createdAt);
+			row = { ...sealed, id, createdAt, updatedAt: time, passwordChangedAt: time };
+			return {
+				items: (items) => {
+					items.delete(itemHash(current));
+					return items.add(itemHash(row));
+				},
+				send: (index) =>
+					this.#request("PUT", `passwords/${id}`, {
+						body: index ? { ...sealed, createdAt: row.createdAt, updatedAt: row.updatedAt, passwordChangedAt: row.passwordChangedAt, index } : sealed,
+					}),
+			};
+		});
+
+		this.#shown.set(id, row);
+		return { ...entry, ...entryTimes(row), id };
 	}
 
 	/**
@@ -540,7 +755,7 @@ export class PasskySession {
 
 		const key = this.#key().vaultKey;
 		const passwords: StoredEncryptedEntry[] = [];
-		const changed: Partial<EncryptedEntry>[] = [];
+		const changed: (Partial<EncryptedEntry> & EntryTimes)[] = [];
 
 		for (const { id, ...fields } of changes) {
 			passwordId(id);
@@ -548,15 +763,38 @@ export class PasskySession {
 			if (error !== null) await translated(Promise.reject(new PasskyError(error)));
 		}
 
-		for (const { id, ...fields } of changes) {
-			const current = await this.#current(id);
-			const sealed = await translated(encryptChanges(fields, key, current));
+		const first = new Map<number, string>();
+		await this.#indexed(async () => {
+			passwords.length = 0;
+			changed.length = 0;
+			const previous: StoredEncryptedEntry[] = [];
+			for (const { id, ...fields } of changes) {
+				const current = await this.#base(id, first);
+				const sealed = await translated(encryptChanges(fields, key, current));
+				const passwordChanged = sealed.password !== undefined || sealed.data !== undefined;
+				const createdAt = current.createdAt ?? now();
+				const time = notBefore(createdAt);
+				const times = { createdAt, updatedAt: time, passwordChangedAt: passwordChanged ? time : (current.passwordChangedAt ?? createdAt) };
 
-			changed.push(sealed);
-			passwords.push({ ...current, ...sealed });
-		}
+				previous.push(current);
+				changed.push({ ...sealed, ...times });
+				passwords.push({ ...current, ...sealed, ...times });
+			}
 
-		await this.#request("PATCH", "passwords", { body: { passwords: passwords.map(({ id }, index) => ({ id, ...changed[index] })) } });
+			return {
+				items: (items) => {
+					for (const row of previous) items.delete(itemHash(row));
+					for (const row of passwords) items.add(itemHash(row));
+					return items;
+				},
+				send: (index) =>
+					this.#request("PATCH", "passwords", {
+						body: index
+							? { passwords: passwords.map(({ id }, position) => ({ id, ...changed[position] })), index }
+							: { passwords: passwords.map(({ id }, position) => ({ id, ...withoutTimes(changed[position]!) })) },
+					}),
+			};
+		});
 		for (const row of passwords) this.#shown.set(row.id, row);
 	}
 
@@ -586,7 +824,23 @@ export class PasskySession {
 	 * @param id - The item's id.
 	 */
 	async deletePassword(id: number): Promise<void> {
-		await this.#request("DELETE", `passwords/${passwordId(id)}`);
+		passwordId(id);
+		await this.#indexed(async () => {
+			let current: StoredEncryptedEntry;
+			try {
+				current = await this.#current(id);
+			} catch (error) {
+				if (error instanceof PasskyApiError && error.code === "NOT_FOUND") return null;
+				throw error;
+			}
+			return {
+				items: (items) => {
+					items.delete(itemHash(current));
+					return items;
+				},
+				send: (index) => this.#request("DELETE", `passwords/${id}`, index ? { body: { index } } : {}),
+			};
+		}, true);
 		this.#shown.delete(id);
 	}
 
@@ -597,10 +851,17 @@ export class PasskySession {
 	 * @returns How many items the server saved.
 	 */
 	async importPasswords(entries: (Entry & EntryTimes)[]): Promise<number> {
-		const passwords = [];
-		for (const entry of entries) passwords.push({ ...(await translated(encryptEntry(entry, this.#key().vaultKey))), ...entryTimes(entry) });
+		const passwords: (EncryptedEntry & EntryTimes)[] = [];
+		const time = Date.now();
+		for (const entry of entries) passwords.push({ ...(await translated(encryptEntry(entry, this.#key().vaultKey))), ...importTimes(entry, time) });
 
-		const response = await this.#request("POST", "passwords/import", { body: { passwords } });
+		const response = await this.#indexed(async () => ({
+			items: (items) => {
+				for (const row of passwords) items.add(itemHash(row));
+				return items;
+			},
+			send: (index) => this.#request("POST", "passwords/import", { body: index ? { passwords, index } : { passwords } }),
+		}));
 		return Number(response?.imported ?? 0);
 	}
 
@@ -611,7 +872,14 @@ export class PasskySession {
 	 * @throws {PasskyApiError} With `INVALID_PASSWORD` when it is wrong.
 	 */
 	async deleteAllPasswords(masterPassword: string): Promise<void> {
-		await this.#request("DELETE", "passwords", { body: { password: await this.#confirm(masterPassword) } });
+		const password = await this.#confirm(masterPassword);
+		await this.#indexed(
+			async () => ({
+				items: () => new Set<string>(),
+				send: (index) => this.#request("DELETE", "passwords", { body: index ? { password, index } : { password } }),
+			}),
+			true,
+		);
 		this.#shown.clear();
 	}
 
@@ -633,19 +901,44 @@ export class PasskySession {
 
 		const keys = await translated(deriveKeys(this.username, next, kdf));
 		let token: string;
+		let index: VaultIndex | null = null;
 		try {
-			const rows = shape.entries(await this.#request("GET", "passwords"));
+			const vault = await this.passwords();
+			if (!vaultIsIntact(vault.integrity)) throw vaultCheckFailed();
+
+			const rows = vault.encrypted;
 			const passwords = await translated(reencryptEntries(rows, this.#key().vaultKey, keys.vaultKey));
 			const identity = await this.#sharingRecord();
 			const sharing = identity ? await resealSharing(identity, this.username, this.#key().vaultKey, keys.vaultKey) : undefined;
+
+			let indexUpdate: IndexUpdate | undefined;
+			if (this.#indexSupported && keys.vaultKey.format === "xchacha20poly1305") {
+				const revision = this.#serverRevision;
+				index = { revision: revision + 1, items: new Set(passwords.map((row, position) => itemHash({ ...row, ...entryTimes(rows[position]!) }))) };
+				indexUpdate = { data: await sealIndex(index, this.username, keys.vaultKey), revision };
+			}
+
 			token = shape.session(
 				await this.#request("PUT", "account/master-password", {
-					body: { password, newPassword: keys.authenticationHash, kdf, passwords, ...(sharing ? { sharing } : {}) },
+					body: {
+						password,
+						newPassword: keys.authenticationHash,
+						kdf,
+						passwords,
+						...(sharing ? { sharing } : {}),
+						...(indexUpdate ? { index: indexUpdate } : {}),
+					},
 				}),
 			).token;
 		} catch (error) {
 			this.#wipe(keys);
 			throw error;
+		}
+
+		if (index) {
+			this.#index = index;
+			this.#serverRevision = index.revision;
+			this.#known = Math.max(this.#known, index.revision);
 		}
 
 		this.token = token;
@@ -867,18 +1160,21 @@ export class PasskySession {
 	/**
 	 * Opens password sharing for this account. Open it again after a master password change.
 	 *
-	 * @param options - The sharing state revision this device saw last, to detect a server that sends an older state.
+	 * @param options - The sharing state revision this device saw last, to detect a server that sends an older state, and
+	 * the {@link SharingClient.identityId} it belonged to. When the identity differs, sharing was set up again (only the
+	 * account owner can do that, because the secret keys must open with the vault key), so the old revision is ignored.
 	 * @returns The sharing client, or `null` when sharing is not set up yet.
 	 * @throws {SharingError} With `ROLLBACK` when the stored state is older than `knownRevision`, or `INVALID_IDENTITY` when it was changed.
 	 */
-	async sharing(options: { knownRevision?: number } = {}): Promise<SharingClient | null> {
+	async sharing(options: { knownRevision?: number; knownIdentity?: string } = {}): Promise<SharingClient | null> {
 		const record = await this.#sharingRecord();
 		if (!record) return null;
 
 		const vaultKey = this.#key().vaultKey;
 		const identity = await openIdentity({ bundle: record.bundle, signature: record.signature, secrets: record.secrets }, this.username, vaultKey);
 		const revision = Number(record.stateRevision);
-		if (!Number.isSafeInteger(revision) || (options.knownRevision !== undefined && revision < options.knownRevision))
+		const sameIdentity = options.knownIdentity === undefined || options.knownIdentity === toBase64Url(fingerprint(identity));
+		if (!Number.isSafeInteger(revision) || (sameIdentity && options.knownRevision !== undefined && revision < options.knownRevision))
 			throw new SharingError("ROLLBACK", "The server sent an older sharing state.");
 
 		return new SharingClient(this.#sharingRequest(), identity, vaultKey, await openState(record.state ?? null, this.username, vaultKey), revision);
@@ -915,4 +1211,28 @@ export class PasskySession {
 	#wipe(keys: AccountKeys): void {
 		if (keys.vaultKey.format === "xchacha20poly1305") keys.vaultKey.key.fill(0);
 	}
+}
+
+function withoutTimes<T extends EntryTimes>(row: T): Omit<T, keyof EntryTimes> {
+	const { createdAt: _created, updatedAt: _updated, passwordChangedAt: _changed, ...rest } = row;
+	return rest;
+}
+
+/**
+ * The times an imported item is stored with: the ones it brings, never in the future, never changed before it was
+ * created, and now for the ones it does not have. The server stores exactly these, so they are part of the item's hash.
+ */
+function importTimes(entry: EntryTimes, time: number): Required<EntryTimes> {
+	const read = (value: string | undefined) => {
+		const parsed = value === undefined ? NaN : Date.parse(value);
+		return Number.isFinite(parsed) ? Math.min(parsed, time) : undefined;
+	};
+	const created = read(entry.createdAt);
+	const updated = read(entry.updatedAt);
+	const changed = read(entry.passwordChangedAt);
+	const known = [updated, changed].filter((value): value is number => value !== undefined);
+	const start = created ?? (known.length > 0 ? Math.min(...known) : time);
+	const iso = (value: number) => new Date(value).toISOString();
+
+	return { createdAt: iso(start), updatedAt: iso(Math.max(updated ?? start, start)), passwordChangedAt: iso(Math.max(changed ?? start, start)) };
 }

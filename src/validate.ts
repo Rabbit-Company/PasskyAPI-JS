@@ -9,6 +9,18 @@
  * ```
  */
 export namespace Validate {
+	const encoder = new TextEncoder();
+
+	/**
+	 * The most UTF-8 bytes each item field holds once encrypted and padded. Letters such as č or ж take 2 bytes and many
+	 * emoji 4, so a value within the character limit can still be too long to store.
+	 */
+	export const byteLimits = { website: 148, username: 148, password: 148, message: 7_459, folder: 148, otpSecret: 727, entryData: 104_959 } as const;
+
+	function fits(value: string, bytes: number): boolean {
+		return value.length * 3 <= bytes || encoder.encode(value).length <= bytes;
+	}
+
 	/**
 	 * Parses a server address. Only `http` and `https` URLs without credentials, query or fragment are accepted.
 	 *
@@ -60,34 +72,39 @@ export namespace Validate {
 		return /^[a-z0-9]{64}$/i.test(token);
 	}
 
-	/** Checks a website or item title: 2 to 100 characters. */
+	/** Checks a website or item title: 2 to 100 characters and at most 148 bytes as UTF-8. */
 	export function website(website: string): boolean {
-		return website.length >= 2 && website.length <= 100;
+		return website.length >= 2 && website.length <= 100 && fits(website, byteLimits.website);
 	}
 
-	/** Checks the username stored in a login: 2 to 100 characters. */
+	/** Checks the username stored in a login: 2 to 100 characters and at most 148 bytes as UTF-8. */
 	export function username(username: string): boolean {
-		return username.length >= 2 && username.length <= 100;
+		return username.length >= 2 && username.length <= 100 && fits(username, byteLimits.username);
 	}
 
-	/** Checks the password stored in a login: 2 to 100 characters. */
+	/** Checks the password stored in a login: 2 to 100 characters and at most 148 bytes as UTF-8. */
 	export function password(password: string): boolean {
-		return password.length >= 2 && password.length <= 100;
+		return password.length >= 2 && password.length <= 100 && fits(password, byteLimits.password);
 	}
 
-	/** Checks a note: at most 5000 characters. */
+	/** Checks a note: at most 5000 characters and 7459 bytes as UTF-8. */
 	export function message(message: string): boolean {
-		return message.length <= 5000;
+		return message.length <= 5000 && fits(message, byteLimits.message);
 	}
 
-	/** Checks a folder name: at most 64 characters without line breaks or other control characters. */
+	/** Checks a folder name: at most 64 characters and 148 bytes as UTF-8, without line breaks or other control characters. */
 	export function folder(folder: string): boolean {
-		return folder.length <= 64 && !/[\u0000-\u001f\u007f]/.test(folder);
+		return folder.length <= 64 && fits(folder, byteLimits.folder) && !/[\u0000-\u001f\u007f]/.test(folder);
 	}
 
-	/** Checks a stored two factor secret or `otpauth://` URI: at most 256 characters without control characters. */
+	/** Checks a stored two factor secret or `otpauth://` URI: at most 256 characters and 727 bytes as UTF-8, without control characters. */
 	export function otpSecret(secret: string): boolean {
-		return secret.length <= 256 && !/[\u0000-\u001f\u007f]/.test(secret);
+		return secret.length <= 256 && fits(secret, byteLimits.otpSecret) && !/[\u0000-\u001f\u007f]/.test(secret);
+	}
+
+	/** Checks the content of an item that is not a login, such as a key pair or card: at most 65536 characters and 104959 bytes as UTF-8. */
+	export function entryData(data: string): boolean {
+		return typeof data === "string" && data.length <= 65_536 && fits(data, byteLimits.entryData);
 	}
 
 	/** Checks a stored item id: a positive safe integer. */

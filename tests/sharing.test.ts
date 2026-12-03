@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
+import Ed25519 from "@rabbit-company/ed25519";
+import MlDsa from "@rabbit-company/ml-dsa";
 import XChaCha20Poly1305 from "@rabbit-company/xchacha20/poly1305";
 
 import { decryptEntry, emptyEntry, encryptEntry, type VaultKey } from "../src/vault.ts";
+import { SIGNATURE_LENGTH, SIGNING_KEY_LENGTH, SIGNING_SECRET_LENGTH, generateSigningKeys, hybridSign, hybridVerify } from "../src/sharing/signing.ts";
 import {
 	changeMembers,
 	contactCode,
@@ -114,7 +117,12 @@ describe("contact codes", () => {
 		const off = digits.slice(0, -1) + String((Number(digits.at(-1)) + 1) % 10);
 
 		for (const attempt of [off, digits.slice(1), `${digits}0`, "", "x".repeat(30)]) expect(matchesContactCode(ana.identity, attempt)).toBe(false);
-		for (const attempt of ["passky-contact:1:ana.novak:short", contactQr(ana.identity).replace("ana.novak", "bob.kovac"), "https://evil.example"])
+		for (const attempt of [
+			"passky-contact:2:ana.novak:short",
+			contactQr(ana.identity).replace("passky-contact:2:", "passky-contact:1:"),
+			contactQr(ana.identity).replace("ana.novak", "bob.kovac"),
+			"https://evil.example",
+		])
 			expect(matchesContactQr(ana.identity, attempt)).toBe(false);
 	});
 });
@@ -373,5 +381,79 @@ describe("folder names", () => {
 
 		expect(await decryptFolderName(sealed, folder.key, folder.manifest.manifest.folderId)).toBe("Family");
 		expect(await code(decryptFolderName(sealed, folder.key, other.manifest.manifest.folderId))).toBe("INVALID_MANIFEST");
+	});
+});
+
+describe("post-quantum signatures", () => {
+	const message = new TextEncoder().encode("4d7f2a9c1e8b");
+
+	test("use Ed25519 and ML-DSA-87 together", async () => {
+		const { publicKey, secretKey } = await generateSigningKeys();
+		const signature = await hybridSign(message, secretKey);
+
+		expect(SIGNING_KEY_LENGTH).toBe(32 + 2592);
+		expect(SIGNING_SECRET_LENGTH).toBe(32 + 32);
+		expect(SIGNATURE_LENGTH).toBe(64 + 4627);
+		expect(publicKey).toHaveLength(SIGNING_KEY_LENGTH);
+		expect(secretKey).toHaveLength(SIGNING_SECRET_LENGTH);
+		expect(signature).toHaveLength(SIGNATURE_LENGTH);
+		expect(await hybridVerify(signature, message, publicKey)).toBe(true);
+		expect(await hybridVerify(signature, new TextEncoder().encode("4d7f2a9c1e8c"), publicKey)).toBe(false);
+	});
+
+	test("need both parts: a valid Ed25519 or ML-DSA signature alone is refused", async () => {
+		const { publicKey, secretKey } = await generateSigningKeys();
+		const other = await generateSigningKeys();
+		const signature = await hybridSign(message, secretKey);
+		const forged = await hybridSign(message, other.secretKey);
+
+		const classicOnly = signature.slice();
+		classicOnly.set(forged.subarray(64), 64);
+		const quantumOnly = signature.slice();
+		quantumOnly.set(forged.subarray(0, 64), 0);
+		expect(await hybridVerify(classicOnly, message, publicKey)).toBe(false);
+		expect(await hybridVerify(quantumOnly, message, publicKey)).toBe(false);
+
+		for (const index of [0, 63, 64, 1000, SIGNATURE_LENGTH - 1]) {
+			const changed = signature.slice();
+			changed[index]! ^= 1;
+			expect(await hybridVerify(changed, message, publicKey)).toBe(false);
+		}
+		expect(await hybridVerify(signature.subarray(1), message, publicKey)).toBe(false);
+		expect(await hybridVerify(signature, message, publicKey.subarray(1))).toBe(false);
+	});
+
+	test("refuse a plain Ed25519 or ML-DSA signature of the same message", async () => {
+		const { publicKey, secretKey } = await generateSigningKeys();
+		const classic = await Ed25519.sign(message, secretKey.subarray(0, 32));
+		const quantum = await MlDsa.ML_DSA_87.sign(message, secretKey.subarray(32));
+
+		expect(await hybridVerify(new Uint8Array([...classic, ...quantum]), message, publicKey)).toBe(false);
+	});
+
+	test("identities are version 2 with hybrid keys, and version 1 records are refused", async () => {
+		const ana = await person("ana.novak");
+		expect(ana.record.bundle.version).toBe(2);
+		expect(ana.identity.signingKey).toHaveLength(SIGNING_KEY_LENGTH);
+		expect(ana.identity.signingSecret).toHaveLength(SIGNING_SECRET_LENGTH);
+		expect(contactQr(ana.identity)).toStartWith("passky-contact:2:ana.novak:");
+
+		const legacy = { ...ana.record, bundle: { ...ana.record.bundle, version: 1 as unknown as 2 } };
+		expect(await code(readContact(legacy, "ana.novak"))).toBe("INVALID_IDENTITY");
+
+		const signingKey = await Ed25519.generateKeyPair();
+		const ed25519Only = { ...ana.record.bundle, signingKey: btoa(String.fromCharCode(...signingKey.publicKey)) };
+		expect(await code(readContact({ bundle: ed25519Only, signature: ana.record.signature }, "ana.novak"))).toBe("INVALID_IDENTITY");
+	});
+
+	test("a member list signed with only the owner's Ed25519 key is refused", async () => {
+		const ana = await person("ana.novak");
+		const folder = await createFolder(ana.identity, []);
+		const signature = Uint8Array.from(atob(folder.manifest.signature), (character) => character.charCodeAt(0));
+		signature.fill(0, 64);
+		const stripped = { ...folder.manifest, signature: btoa(String.fromCharCode(...signature)) };
+
+		expect(await code(verifyManifest(stripped, contactOf(ana.identity), { folderId: folder.manifest.manifest.folderId }))).toBe("INVALID_MANIFEST");
+		expect(await verifyManifest(folder.manifest, contactOf(ana.identity), { folderId: folder.manifest.manifest.folderId })).toMatchObject({ version: 2 });
 	});
 });

@@ -59,3 +59,29 @@ describe("account values", () => {
 		for (const invalid of ["x".repeat(35), "x".repeat(256), `${"x".repeat(40)} `]) expect(Validate.encryptedField(invalid, 255)).toBe(false);
 	});
 });
+
+describe("item fields hold what fits once encrypted", () => {
+	test.each([
+		["website", Validate.website, "🔑".repeat(37), "🔑".repeat(37) + "a"],
+		["username", Validate.username, "ж".repeat(74), "ж".repeat(74) + "a"],
+		["password", Validate.password, "日".repeat(49) + "a", "日".repeat(49) + "ab"],
+		["message", Validate.message, "ж".repeat(3729) + "a", "ж".repeat(3730)],
+		["folder", Validate.folder, "č".repeat(64), "日".repeat(49) + "ab"],
+		["otpSecret", Validate.otpSecret, "日".repeat(242) + "a", "日".repeat(243)],
+		["entryData", Validate.entryData, "ж".repeat(52_479) + "a", "ж".repeat(52_480)],
+	] as const)("%s counts UTF-8 bytes", (_, check, longest, tooLong) => {
+		expect(check(longest)).toBe(true);
+		expect(check(tooLong)).toBe(false);
+	});
+
+	test("plain English text keeps the character limits", () => {
+		expect(Validate.password("p".repeat(100))).toBe(true);
+		expect(Validate.password("p".repeat(101))).toBe(false);
+		expect(Validate.message("m".repeat(5000))).toBe(true);
+		expect(Validate.message("m".repeat(5001))).toBe(false);
+	});
+
+	test("the byte limits match the limits of each field", () => {
+		expect(Validate.byteLimits).toEqual({ website: 148, username: 148, password: 148, message: 7_459, folder: 148, otpSecret: 727, entryData: 104_959 });
+	});
+});

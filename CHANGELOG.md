@@ -1,5 +1,31 @@
 # Changelog
 
+## 10.2.0
+
+### Changed
+
+- Sharing is now post-quantum (protocol version 2). Every signature in sharing is a hybrid of Ed25519 and ML-DSA-87 (FIPS 204, NIST category 5, the level CNSA 2.0 requires), and it is valid only when both parts verify, so forging one needs both algorithms broken:
+  - identities, member lists, folder key grants and items are all signed this way
+  - signing keys are 2,624 bytes (Ed25519 + ML-DSA-87 public keys) and signatures 4,691 bytes
+  - folder keys are still sent with X-Wing (X25519 + ML-KEM-768), which is already post-quantum
+- Version 1 identities, member lists, grants, items, contact codes and contact QR codes (`passky-contact:1:`) are refused. Contact codes change, so people verify each other again.
+- Needs Passky Server 10.1, which removes version 1 sharing data. Everyone who used sharing sets it up again.
+- New dependency: `@rabbit-company/ml-dsa`.
+- Changes to entries now send their times, and the server stores them exactly, because they are part of each entry's hash in the vault index.
+- `MAX_ENTRY_DATA` is now 65,536 characters (was 32,768), and encrypted `data` may be up to 140,000 characters (was 70,000), so post-quantum PGP keys fit in one item: an ML-DSA-87 + Ed448 key pair is about 52,000 characters. Needs Passky Server 10.1. Older servers refuse items above the old limit.
+
+### New
+
+- Vault index: `PasskySession` keeps an encrypted index of every entry and its times on the server, and `passwords` checks the vault against it. The result is `Vault.integrity` (`older`, `missing`, `unexpected`, `damaged`), and `vaultIsIntact` tells whether everything matched. Pass the stored `vaultRevision` as `knownRevision` to notice a vault rolled back to an older state, and call `acceptVault` once the person agreed to keep the vault as the server has it. Needs Passky Server 10.1.
+- New error codes: `VAULT_CHECK_FAILED` (changes wait until the person reviewed a vault that does not match its index), `ITEM_CHANGED` (another device changed the same entry) and `CLIENT_UPDATE_REQUIRED` (from the server, for clients without vault index support).
+- `itemHash`, `sealIndex`, `openIndex` and `compareVault` for clients that work with the index directly.
+- `SharingClient.identityId` and the `knownIdentity` option of `PasskySession.sharing`. Store the identity together with the revision: after sharing is set up again, the lower revision of the new identity is no longer mistaken for a rollback.
+- `Validate.byteLimits` and `Validate.entryData`.
+
+### Fixed
+
+- Text with accented letters, other alphabets or emoji passed `validateEntry` and then failed when encrypted, because the limits counted characters while the encrypted fields have a fixed size in bytes. For example, a password of 80 Cyrillic letters was accepted and then refused with `INVALID_ENCRYPTED_PASSWORD`. The website, username, password, note, folder, two factor secret and `data` checks now also count UTF-8 bytes (148 for the short fields, 7,459 for notes, 727 for two factor secrets and 104,959 for `data`), so such text gets a clear error before encryption. Plain English text keeps the character limits.
+
 ## 10.1.0
 
 ### New

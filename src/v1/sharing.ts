@@ -1,6 +1,6 @@
 import XChaCha20Poly1305 from "@rabbit-company/xchacha20/poly1305";
 
-import { toBase64 } from "../sharing/bytes.ts";
+import { toBase64, toBase64Url } from "../sharing/bytes.ts";
 import {
 	changeMembers,
 	createFolder,
@@ -23,6 +23,7 @@ import {
 	SharingError,
 	contactCode,
 	contactQr,
+	fingerprint,
 	matchesContactCode,
 	matchesContactQr,
 	readContact,
@@ -48,7 +49,7 @@ export interface FolderState {
 
 /** What this account remembers between sessions: verified contacts and the last versions it saw. */
 export interface SharingState {
-	/** Verified contacts: username to Ed25519 public key in base64. */
+	/** Verified contacts: username to hybrid Ed25519 + ML-DSA-87 public key in base64. */
 	contacts: Record<string, string>;
 	/** The last member list and item revisions seen in each folder. */
 	folders: Record<string, FolderState>;
@@ -106,7 +107,7 @@ interface Loaded {
 const emptyState = (): SharingState => ({ contacts: {}, folders: {} });
 
 function stateLabel(username: string): string {
-	return `passky-sharing-state:${username}`;
+	return `passky-sharing-state-v2:${username}`;
 }
 
 function modernKey(vaultKey: VaultKey): Uint8Array {
@@ -216,6 +217,14 @@ export class SharingClient {
 	/** Your contact QR text, for people who scan it to verify you. */
 	get contactQr(): string {
 		return contactQr(this.me);
+	}
+
+	/**
+	 * Identifies your sharing identity: its full fingerprint in base64url. Remember it together with {@link revision}, so
+	 * a new identity after setting up sharing again is not mistaken for a rollback.
+	 */
+	get identityId(): string {
+		return toBase64Url(fingerprint(this.me));
 	}
 
 	/** The revision of the stored sharing state. Remember it and pass it to {@link PasskySession.sharing} to detect a rollback. */
