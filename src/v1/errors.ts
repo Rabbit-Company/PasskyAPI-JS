@@ -37,6 +37,16 @@ export class PasskyApiError extends Error {
 	}
 }
 
+/**
+ * Whether the error says the session was revoked, from another device or by a master password change, rather than
+ * expired. Ask for a full sign in then instead of calling {@link PasskySession.renew}.
+ *
+ * @param error - Any caught error.
+ */
+export function sessionRevoked(error: unknown): boolean {
+	return error instanceof PasskyApiError && error.code === "UNAUTHORIZED" && error.details.reason === "REVOKED";
+}
+
 export function invalidInput(field: string, message: string): PasskyApiError {
 	return new PasskyApiError("VALIDATION_FAILED", message, 0, { field });
 }

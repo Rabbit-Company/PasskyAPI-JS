@@ -61,6 +61,23 @@ import { register } from "@rabbit-company/webauthn/browser";
 const { backupCodes } = await session.addSecurityKey("Blue key", register);
 ```
 
+### Ended and revoked sessions
+
+Sessions end after 30 minutes without requests, after 12 hours, or when the IP address changes. Requests then get a new session on their own with the keys the unlocked session holds. When the account uses two factor authentication, they throw `UNAUTHORIZED` instead, and `session.renew()` returns the challenge to submit.
+
+A session revoked from another device, or ended by a master password change, is not renewed. Requests throw `UNAUTHORIZED`, and `sessionRevoked(error)` is true. Ask for the master password and sign in again. This needs Passky Server 10.2.
+
+```ts
+import { PasskyApiError, sessionRevoked } from "@rabbit-company/passky-api";
+
+try {
+	await session.refresh();
+} catch (error) {
+	if (sessionRevoked(error)) showSignIn();
+	else if (error instanceof PasskyApiError && error.code === "UNAUTHORIZED") await askForSecondFactor(await session.renew());
+}
+```
+
 ### Remembering key derivation settings
 
 Store `session.kdf` after signing in and pass it as `knownKdf` next time. Sign in then fails with `KDF_DOWNGRADE` when a server offers weaker settings than the account uses.

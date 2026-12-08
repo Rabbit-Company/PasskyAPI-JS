@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/passky-api",
-	"version": "10.2.0",
+	"version": "10.3.0",
 	"description": "Client library for Passky Server: Argon2id key derivation, XChaCha20-Poly1305 vault encryption and the REST API",
 	"main": "./module/passky.js",
 	"browser": "./module/passky.js",
@@ -21,7 +21,9 @@
 	"scripts": {
 		"build": "bun run build.ts",
 		"test": "bun test",
-		"typecheck": "tsc --noEmit"
+		"typecheck": "tsc --noEmit",
+		"format": "bun fmt",
+		"format:check": "bun fmt --check"
 	},
 	"files": [
 		"module/passky.js",

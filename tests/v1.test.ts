@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { ErrorCode } from "../src/errors.ts";
 import { createKdf, deriveKeys } from "../src/kdf.ts";
 import { PasskyServer } from "../src/passky-api.ts";
-import { Passky, PasskyApiError, PasskySession, type SignIn } from "../src/passky.ts";
+import { Passky, PasskyApiError, PasskySession, sessionRevoked, type SignIn } from "../src/passky.ts";
 import { emptyEntry, type Entry } from "../src/vault.ts";
 import { SoftwareAuthenticator } from "./support/authenticator.ts";
 import { serverMissing, startServer, type RunningServer } from "./support/server.ts";
@@ -150,7 +150,7 @@ describe.skipIf(serverMissing)("accounts and sessions", () => {
 
 		await other.signOutEverywhere();
 		await failure(other.refresh(), "UNAUTHORIZED");
-		expect((await third.refresh()).username).toBe(username);
+		expect(sessionRevoked(await failure(third.refresh(), "UNAUTHORIZED"))).toBe(true);
 	});
 
 	test("sends nothing once signed out", async () => {
@@ -224,19 +224,27 @@ describe.skipIf(serverMissing)("locking and renewing", () => {
 	});
 
 	test("renews an ended session without asking when there is no second factor", async () => {
-		const { username, session } = await account();
-		await opened(await passky.signIn(username, masterPassword)).signOutEverywhere();
+		const { session } = await account();
+		await PasskySession.restore(JSON.parse(JSON.stringify(session.snapshot()))).signOut();
 
 		expect((await session.passwords()).entries).toEqual([]);
 	});
 
-	test("needs a second factor to renew when the account has one", async () => {
+	test("does not renew a session revoked from another device", async () => {
 		const { username, session } = await account();
-		const setup = await session.startTotp();
-		const [backupCode] = (await session.confirmTotp(await totp(setup.secret)))!;
+		await opened(await passky.signIn(username, masterPassword)).signOutEverywhere();
 
-		const other = (await passky.signIn(username, masterPassword)).secondFactor!;
-		await (await other.submit({ backupCode: backupCode! })).signOutEverywhere();
+		const error = await failure(session.passwords(), "UNAUTHORIZED");
+		expect(sessionRevoked(error)).toBe(true);
+		expect(sessionRevoked(new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401))).toBe(false);
+	});
+
+	test("needs a second factor to renew when the account has one", async () => {
+		const { session } = await account();
+		const setup = await session.startTotp();
+		await session.confirmTotp(await totp(setup.secret));
+
+		await PasskySession.restore(JSON.parse(JSON.stringify(session.snapshot()))).signOut();
 
 		await failure(session.passwords(), "UNAUTHORIZED");
 		const challenge = await session.renew();

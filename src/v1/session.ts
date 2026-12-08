@@ -22,7 +22,7 @@ import {
 import { toBase64Url } from "../sharing/bytes.ts";
 import { compareVault, itemHash, openIndex, sealIndex, type VaultIndex } from "../vault-index.ts";
 import { SharingError, createIdentity, fingerprint, openIdentity } from "../sharing/identity.ts";
-import { PasskyApiError, invalidInput, translated } from "./errors.ts";
+import { PasskyApiError, invalidInput, sessionRevoked, translated } from "./errors.ts";
 import { SharingClient, openState, resealSharing, type SharingRequest } from "./sharing.ts";
 import { call, type CallOptions, type Method } from "./http.ts";
 import * as shape from "./shape.ts";
@@ -430,6 +430,8 @@ export class PasskySession {
 			return await call(this.base, method, path, { ...options, token: this.token });
 		} catch (error) {
 			if (!renewable || !(error instanceof PasskyApiError) || error.code !== "UNAUTHORIZED") throw error;
+			// Someone revoked this session, so a full sign in decides whether it may go on, not the keys it holds.
+			if (sessionRevoked(error)) throw error;
 			if ((await this.renew().catch(() => error)) !== null) throw error;
 
 			return this.#request(method, path, options, false);
@@ -484,7 +486,8 @@ export class PasskySession {
 	}
 
 	/**
-	 * Gets a new session token with the keys this session holds. Requests do this on their own when the token expires.
+	 * Gets a new session token with the keys this session holds. Requests do this on their own when the token expires,
+	 * but not when the session was revoked: see {@link sessionRevoked}.
 	 *
 	 * @returns `null` when renewed, or a challenge when the account needs a second factor.
 	 */

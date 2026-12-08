@@ -1568,7 +1568,8 @@ export declare class PasskySession {
 	 */
 	unlock(masterPassword: string): Promise<boolean>;
 	/**
-	 * Gets a new session token with the keys this session holds. Requests do this on their own when the token expires.
+	 * Gets a new session token with the keys this session holds. Requests do this on their own when the token expires,
+	 * but not when the session was revoked: see {@link sessionRevoked}.
 	 *
 	 * @returns `null` when renewed, or a challenge when the account needs a second factor.
 	 */
@@ -1940,6 +1941,13 @@ export declare class PasskyApiError extends Error {
 	 */
 	constructor(code: string, message: string, status?: number, details?: Record<string, unknown>);
 }
+/**
+ * Whether the error says the session was revoked, from another device or by a master password change, rather than
+ * expired. Ask for a full sign in then instead of calling {@link PasskySession.renew}.
+ *
+ * @param error - Any caught error.
+ */
+export declare function sessionRevoked(error: unknown): boolean;
 /**
  * The vault index lets a device notice when a server hides items, brings back an older version of an item or changes
  * one. It lists a short hash of every encrypted item, together with a revision that grows with every change, and is

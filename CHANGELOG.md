@@ -1,5 +1,16 @@
 # Changelog
 
+## 10.3.0
+
+### Changed
+
+- A session revoked from another device, or ended by a master password change, is no longer renewed on its own with the keys the session holds. Requests throw `UNAUTHORIZED`, and the app should ask for the master password and sign in again. Sessions that expired or moved to another IP address are still renewed as before. Older servers do not say why a session ended, so with them every session is renewed as before.
+
+### New
+
+- `sessionRevoked(error)` tells whether an error means the session was revoked rather than expired. Passky Server 10.2 sends this as `details.reason` set to `REVOKED` on its `401 UNAUTHORIZED` answer.
+- `STORE_UNAVAILABLE` is the new error code Passky Server 10.2 sends with status 503 when it can not reach its session store. Retry after the seconds in `Retry-After`.
+
 ## 10.2.0
 
 ### Changed
