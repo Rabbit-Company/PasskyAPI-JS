@@ -270,6 +270,51 @@ describe.skipIf(serverMissing)("locking and renewing", () => {
 	});
 });
 
+describe.skipIf(serverMissing)("device-bound sessions", () => {
+	const withoutProof = (session: PasskySession, path: string) =>
+		fetch(new URL(path, session.snapshot().base), { headers: { Authorization: `Bearer ${session.snapshot().token}` } });
+
+	test("make the token useless without the key on this device", async () => {
+		const { session } = await account();
+		expect(session.deviceBound).toBe(true);
+
+		const response = await withoutProof(session, "account");
+		expect(response.status).toBe(401);
+		expect(((await response.json()) as { error: { details: { reason: string } } }).error.details.reason).toBe("PROOF_REQUIRED");
+		expect((await session.refresh()).username).toBe(session.username);
+	});
+
+	test("keep signing after a JSON round trip of the snapshot", async () => {
+		const { session } = await account();
+		const snapshot = JSON.parse(JSON.stringify(session.snapshot()));
+		expect(snapshot.device.macKey).toMatch(/^[A-Za-z0-9_-]{86}$/);
+
+		const restored = PasskySession.restore(snapshot);
+		expect(restored.deviceBound).toBe(true);
+		expect((await restored.passwords()).entries).toEqual([]);
+		expect(() => PasskySession.restore({ ...snapshot, device: { macKey: "short" } })).toThrow(PasskyApiError);
+	});
+
+	test("correct a wrong clock with the server time", async () => {
+		const { session } = await account();
+		(session as unknown as { device: { clockOffset: number } }).device.clockOffset = -60 * 60_000;
+
+		expect((await session.refresh()).username).toBe(session.username);
+		expect((await session.authorizedFetch("GET", "sessions")).status).toBe(200);
+	});
+
+	test("sign requests the library does not wrap", async () => {
+		const { session } = await account();
+		const response = await session.authorizedFetch("PATCH", "sessions/current", { client: "linux", version: "10.4.0" });
+		expect(response.status).toBe(204);
+
+		const listed = (await (await session.authorizedFetch("GET", "sessions")).json()) as { sessions: { client: string; deviceBound: boolean }[] };
+		expect(listed.sessions).toEqual([expect.objectContaining({ client: "linux", deviceBound: true })]);
+		for (const path of ["https://evil.example/sessions", "//evil.example/sessions", "../../../other", "/sessions"])
+			await expect(session.authorizedFetch("GET", path)).rejects.toMatchObject({ code: "VALIDATION_FAILED", details: { field: "path" } });
+	});
+});
+
 describe.skipIf(serverMissing)("snapshots", () => {
 	test("restore an unlocked session after a JSON round trip", async () => {
 		const { session } = await account();
@@ -478,6 +523,7 @@ describe.skipIf(serverMissing)("master password", () => {
 
 		await failure(session.changeMasterPassword("wrong master password", "a brand new master password", fastParameters), "INVALID_PASSWORD");
 		await session.changeMasterPassword(masterPassword, "a brand new master password", { memory: 32_768, iterations: 2, parallelism: 1 });
+		expect(session.deviceBound).toBe(true);
 
 		expect((await session.passwords()).entries).toEqual(before);
 		expect(session.kdf).toMatch(/m=32768,t=2,p=1/);

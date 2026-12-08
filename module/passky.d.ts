@@ -1274,6 +1274,41 @@ export declare class SharingClient {
  * @returns The 30 digit code in six groups.
  */
 export declare function contactCodeOf(contact: Contact): string;
+/**
+ * The key a device-bound session makes its proofs with, as {@link PasskySession.snapshot} saves it. Store the snapshot
+ * only where the platform keeps secrets safe.
+ */
+export interface StoredDeviceKey {
+	/** The 64 byte HMAC-SHA-512 key, base64url. */
+	macKey: string;
+}
+declare class DeviceKey {
+	#private;
+	readonly stored: StoredDeviceKey;
+	/** How far the server's clock is ahead of this device's, in milliseconds. */
+	clockOffset: number;
+	constructor(stored: StoredDeviceKey);
+	/**
+	 * Restores a key saved in a snapshot.
+	 *
+	 * @throws {PasskyApiError} With `INVALID_SNAPSHOT` when the key is damaged.
+	 */
+	static restore(value: unknown): DeviceKey;
+	/**
+	 * Makes the proof for one request of the session that `token` belongs to.
+	 *
+	 * @returns The value of the `Passky-Proof` header.
+	 */
+	proof(token: string, method: string, path: string, body: string): Promise<string>;
+	/**
+	 * Takes the server time from an error about a proof, so the next proof uses the server's clock.
+	 *
+	 * @returns `true` when the error was about a proof and the request may be sent again.
+	 */
+	correct(error: unknown): boolean;
+	/** Takes the server time a sign in answered with. */
+	synchronize(serverTime: unknown): void;
+}
 /** A second factor an account can sign in with. */
 export type SecondFactorMethod = "totp" | "yubikey" | "security-key" | "backup-code";
 /** Public information about a server, from {@link Passky.info}. */
@@ -1390,7 +1425,7 @@ export interface Vault extends DecryptedVault {
 	/** The result of checking the items against the vault index. */
 	integrity: VaultIntegrity;
 }
-export type Opener = (token: string, account: AccountDetails) => PasskySession;
+export type Opener = (token: string, account: AccountDetails, device: DeviceKey | null) => PasskySession;
 /** A vault key in a form that can be saved as JSON. Xchacha20poly1305 keys are base64. */
 export type StoredVaultKey = {
 	format: "legacy";
@@ -1419,6 +1454,8 @@ export interface SessionSnapshot {
 	} | null;
 	/** The newest vault index revision the session saw, from {@link PasskySession.vaultRevision}. */
 	vaultRevision?: number;
+	/** The key the session is bound to, when the server binds sessions to devices. */
+	device?: StoredDeviceKey;
 }
 /**
  * A sign in that waits for a second factor. Get one from {@link Passky.signIn} or {@link PasskySession.renew}.
@@ -1445,6 +1482,7 @@ export declare class SecondFactorChallenge {
 	/** The second factors the account accepts. */
 	methods: SecondFactorMethod[];
 	private securityKeyOptions;
+	private exchange;
 	/**
 	 * Creates a challenge. Use {@link Passky.signIn} instead.
 	 *
@@ -1507,6 +1545,7 @@ export declare class PasskySession {
 	private readonly base;
 	private token;
 	private details;
+	private device;
 	private keys;
 	private check;
 	/**
@@ -1516,8 +1555,9 @@ export declare class PasskySession {
 	 * @param token - Session token.
 	 * @param details - The account.
 	 * @param keys - Keys derived from the master password.
+	 * @param device - The key the session is bound to, or `null` when the server does not bind sessions.
 	 */
-	constructor(base: URL, token: string, details: AccountDetails, keys: AccountKeys);
+	constructor(base: URL, token: string, details: AccountDetails, keys: AccountKeys, device?: DeviceKey | null);
 	/**
 	 * Restores a session saved with {@link PasskySession.snapshot}.
 	 *
@@ -1551,6 +1591,20 @@ export declare class PasskySession {
 	get kdf(): string | null;
 	/** A copy of the account details from the last refresh. */
 	get account(): AccountDetails;
+	/**
+	 * Sends a request with this session's token and, when the session is bound to this device, a proof signed with
+	 * its key. For endpoints this library does not wrap. It does not renew the session.
+	 *
+	 * @param method - HTTP method.
+	 * @param path - Path after `/api/v1/`, with the query, for example `sessions`.
+	 * @param body - Sent as JSON when given.
+	 * @returns The response as the server sent it.
+	 * @throws {PasskyApiError} With `SERVER_UNREACHABLE` when the server can not be reached, `UNAUTHORIZED` when signed out, or
+	 *   `VALIDATION_FAILED` when `path` leads outside the Passky API.
+	 */
+	authorizedFetch(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<Response>;
+	/** Whether the server bound this session to a key on this device, so the token alone is useless. */
+	get deviceBound(): boolean;
 	/**
 	 * Checks a master password on the device, without a request.
 	 *

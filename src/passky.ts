@@ -66,6 +66,7 @@ export {
 } from "./vault.ts";
 export { Passky, type Registration, type SignIn, type SignInOptions } from "./v1/client.ts";
 export { PasskyApiError, sessionRevoked } from "./v1/errors.ts";
+export type { StoredDeviceKey } from "./v1/device.ts";
 export {
 	PasskySession,
 	SecondFactorChallenge,

@@ -1,6 +1,6 @@
 {
 	"name": "@rabbit-company/passky-api",
-	"version": "10.3.0",
+	"version": "10.4.0",
 	"exports": "./src/passky.ts",
 	"publish": {
 		"include": [
@@ -16,6 +16,7 @@
 			"src/validate.ts",
 			"src/vault.ts",
 			"src/v1/client.ts",
+			"src/v1/device.ts",
 			"src/v1/errors.ts",
 			"src/v1/http.ts",
 			"src/v1/session.ts",

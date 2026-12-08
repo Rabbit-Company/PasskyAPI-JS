@@ -24,7 +24,8 @@ import { compareVault, itemHash, openIndex, sealIndex, type VaultIndex } from ".
 import { SharingError, createIdentity, fingerprint, openIdentity } from "../sharing/identity.ts";
 import { PasskyApiError, invalidInput, sessionRevoked, translated } from "./errors.ts";
 import { SharingClient, openState, resealSharing, type SharingRequest } from "./sharing.ts";
-import { call, type CallOptions, type Method } from "./http.ts";
+import { DeviceKey, DeviceKeyExchange, type StoredDeviceKey } from "./device.ts";
+import { call, send, type CallOptions, type Method } from "./http.ts";
 import * as shape from "./shape.ts";
 import type { AccountDetails, SecondFactor, SecondFactorMethod, SecurityKey, SecurityKeyAuthenticator, SecurityKeyCreator, TotpSetup } from "./types.ts";
 
@@ -89,7 +90,7 @@ const now = () => new Date().toISOString();
 /** The current time, but never before the item was created, as the server stores it. */
 const notBefore = (createdAt: string) => new Date(Math.max(Date.now(), Date.parse(createdAt))).toISOString();
 
-type Opener = (token: string, account: AccountDetails) => PasskySession;
+type Opener = (token: string, account: AccountDetails, device: DeviceKey | null) => PasskySession;
 
 /** A vault key in a form that can be saved as JSON. Xchacha20poly1305 keys are base64. */
 export type StoredVaultKey = { format: "legacy"; key: string } | { format: "xchacha20poly1305"; key: string };
@@ -111,6 +112,8 @@ export interface SessionSnapshot {
 	keys: { authenticationHash: string; vaultKey: StoredVaultKey } | null;
 	/** The newest vault index revision the session saw, from {@link PasskySession.vaultRevision}. */
 	vaultRevision?: number;
+	/** The key the session is bound to, when the server binds sessions to devices. */
+	device?: StoredDeviceKey;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -176,6 +179,7 @@ export class SecondFactorChallenge {
 	/** The second factors the account accepts. */
 	methods: SecondFactorMethod[] = [];
 	private securityKeyOptions: RequestOptionsJSON | null = null;
+	private exchange: DeviceKeyExchange | null | undefined = undefined;
 
 	/**
 	 * Creates a challenge. Use {@link Passky.signIn} instead.
@@ -215,13 +219,25 @@ export class SecondFactorChallenge {
 	 * @returns The new session.
 	 */
 	async open(factor: SecondFactor | Record<string, never>): Promise<PasskySession> {
-		const response = await call(this.base, "POST", "sessions", { body: { username: this.username, password: this.authenticationHash, ...factor } });
+		// One key exchange for every attempt of this sign in. Servers that do not bind sessions ignore the key.
+		if (this.exchange === undefined) this.exchange = DeviceKeyExchange.supported ? await DeviceKeyExchange.start().catch(() => null) : null;
+		const exchange = this.exchange;
+		const response = await call(this.base, "POST", "sessions", {
+			body: { username: this.username, password: this.authenticationHash, ...factor, ...(exchange ? { deviceKey: exchange.publicKey } : {}) },
+		});
 		const { token } = shape.session(response);
 		const account = shape.account(response.account);
 
 		if (account.username !== this.username || account.kdf !== this.kdf) throw new PasskyApiError("INVALID_RESPONSE", "Server sent an invalid response.");
 
-		return this.opener(token, account);
+		// The key pair belongs to this sign in only. A later sign in starts a new exchange.
+		this.exchange = undefined;
+		let device: DeviceKey | null = null;
+		if (exchange && response.deviceBound === true) {
+			device = await exchange.complete(response.deviceCiphertext);
+			device.synchronize(response.serverTime);
+		} else exchange?.wipe();
+		return this.opener(token, account, device);
 	}
 
 	/**
@@ -314,12 +330,14 @@ export class PasskySession {
 	 * @param token - Session token.
 	 * @param details - The account.
 	 * @param keys - Keys derived from the master password.
+	 * @param device - The key the session is bound to, or `null` when the server does not bind sessions.
 	 */
 	constructor(
 		private readonly base: URL,
 		private token: string,
 		private details: AccountDetails,
 		keys: AccountKeys,
+		private device: DeviceKey | null = null,
 	) {
 		this.keys = keys;
 		this.check = unlockCheck(keys.authenticationHash);
@@ -351,7 +369,8 @@ export class PasskySession {
 		const keys = storedKeys(snapshot.keys);
 		if (keys && !sameText(unlockCheck(keys.authenticationHash), snapshot.check)) throw invalid();
 
-		const session = new PasskySession(base, snapshot.token, account, keys ?? { authenticationHash: "", vaultKey: { format: "legacy", key: "" } });
+		const device = snapshot.device === undefined ? null : DeviceKey.restore(snapshot.device);
+		const session = new PasskySession(base, snapshot.token, account, keys ?? { authenticationHash: "", vaultKey: { format: "legacy", key: "" } }, device);
 		session.check = snapshot.check;
 		session.keys = keys;
 		if (Number.isSafeInteger(snapshot.vaultRevision) && snapshot.vaultRevision! > 0) session.#known = snapshot.vaultRevision!;
@@ -380,6 +399,7 @@ export class PasskySession {
 			check: this.check,
 			keys: keys && vaultKey ? { authenticationHash: keys.authenticationHash, vaultKey } : null,
 			...(this.#known > 0 ? { vaultRevision: this.#known } : {}),
+			...(this.device ? { device: structuredClone(this.device.stored) } : {}),
 		};
 	}
 
@@ -393,7 +413,13 @@ export class PasskySession {
 	 * @returns A challenge that opens a session with these keys.
 	 */
 	static challenge(base: URL, username: string, kdf: string | null, keys: AccountKeys): SecondFactorChallenge {
-		return new SecondFactorChallenge(base, username, kdf, keys.authenticationHash, (token, account) => new PasskySession(base, token, account, keys));
+		return new SecondFactorChallenge(
+			base,
+			username,
+			kdf,
+			keys.authenticationHash,
+			(token, account, device) => new PasskySession(base, token, account, keys, device),
+		);
 	}
 
 	/** Whether the vault key was removed with {@link PasskySession.lock}. */
@@ -427,7 +453,7 @@ export class PasskySession {
 		this.#key();
 
 		try {
-			return await call(this.base, method, path, { ...options, token: this.token });
+			return await this.#call(method, path, options);
 		} catch (error) {
 			if (!renewable || !(error instanceof PasskyApiError) || error.code !== "UNAUTHORIZED") throw error;
 			// Someone revoked this session, so a full sign in decides whether it may go on, not the keys it holds.
@@ -436,6 +462,52 @@ export class PasskySession {
 
 			return this.#request(method, path, options, false);
 		}
+	}
+
+	/** Sends a request with the token and, for a bound session, its proof. Retries once with the server's clock. */
+	async #call(method: Method, path: string, options: Omit<CallOptions, "token"> = {}): Promise<any> {
+		try {
+			return await call(this.base, method, path, this.#credentials(options));
+		} catch (error) {
+			if (!this.device?.correct(error)) throw error;
+			return call(this.base, method, path, this.#credentials(options));
+		}
+	}
+
+	#credentials(options: Omit<CallOptions, "token">): CallOptions {
+		const { token, device } = this;
+		return { ...options, token, ...(device ? { proof: (method, path, body) => device.proof(token, method, path, body) } : {}) };
+	}
+
+	/**
+	 * Sends a request with this session's token and, when the session is bound to this device, a proof signed with
+	 * its key. For endpoints this library does not wrap. It does not renew the session.
+	 *
+	 * @param method - HTTP method.
+	 * @param path - Path after `/api/v1/`, with the query, for example `sessions`.
+	 * @param body - Sent as JSON when given.
+	 * @returns The response as the server sent it.
+	 * @throws {PasskyApiError} With `SERVER_UNREACHABLE` when the server can not be reached, `UNAUTHORIZED` when signed out, or
+	 *   `VALIDATION_FAILED` when `path` leads outside the Passky API.
+	 */
+	async authorizedFetch(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<Response> {
+		if (!this.token) throw new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401);
+		const options = body === undefined ? {} : { body };
+		const response = await send(this.base, method, path, this.#credentials(options));
+		if (response.status !== 401 || !this.device) return response;
+
+		const error = (await response
+			.clone()
+			.json()
+			.catch(() => null)) as { error?: { details?: Record<string, unknown> } } | null;
+		const details = error?.error?.details ?? {};
+		if (!this.device.correct(new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401, details))) return response;
+		return send(this.base, method, path, this.#credentials(options));
+	}
+
+	/** Whether the server bound this session to a key on this device, so the token alone is useless. */
+	get deviceBound(): boolean {
+		return this.device !== null;
 	}
 
 	async #confirm(masterPassword: string): Promise<string> {
@@ -494,8 +566,9 @@ export class PasskySession {
 	async renew(): Promise<SecondFactorChallenge | null> {
 		if (!this.token) throw new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401);
 
-		const challenge = new SecondFactorChallenge(this.base, this.username, this.kdf, this.#key().authenticationHash, (token, account) => {
+		const challenge = new SecondFactorChallenge(this.base, this.username, this.kdf, this.#key().authenticationHash, (token, account, device) => {
 			this.token = token;
+			this.device = device;
 			this.details = account;
 			return this;
 		});
@@ -921,18 +994,19 @@ export class PasskySession {
 				indexUpdate = { data: await sealIndex(index, this.username, keys.vaultKey), revision };
 			}
 
-			token = shape.session(
-				await this.#request("PUT", "account/master-password", {
-					body: {
-						password,
-						newPassword: keys.authenticationHash,
-						kdf,
-						passwords,
-						...(sharing ? { sharing } : {}),
-						...(indexUpdate ? { index: indexUpdate } : {}),
-					},
-				}),
-			).token;
+			const response = await this.#request("PUT", "account/master-password", {
+				body: {
+					password,
+					newPassword: keys.authenticationHash,
+					kdf,
+					passwords,
+					...(sharing ? { sharing } : {}),
+					...(indexUpdate ? { index: indexUpdate } : {}),
+				},
+			});
+			token = shape.session(response).token;
+			// The new session stays bound to this device's key on servers that bind sessions.
+			if (response.deviceBound !== true) this.device = null;
 		} catch (error) {
 			this.#wipe(keys);
 			throw error;
@@ -1122,9 +1196,10 @@ export class PasskySession {
 
 	/** Signs out this session and wipes its keys. */
 	async signOut(): Promise<void> {
-		const token = this.token;
+		if (!this.token) return this.#close();
+		const options = this.#credentials({});
 		this.#close();
-		if (token) await call(this.base, "DELETE", "sessions/current", { token });
+		await call(this.base, "DELETE", "sessions/current", options);
 	}
 
 	/** Signs out every session of the account, this one included. */
@@ -1208,6 +1283,7 @@ export class PasskySession {
 	#close(): void {
 		this.#shown.clear();
 		this.token = "";
+		this.device = null;
 		this.lock();
 	}
 

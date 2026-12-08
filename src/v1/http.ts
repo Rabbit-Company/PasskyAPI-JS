@@ -1,12 +1,15 @@
 import { REQUEST_TIMEOUT, readText } from "../http.ts";
 import Validate from "../validate.ts";
-import { PasskyApiError, invalidResponse } from "./errors.ts";
+import type { ProofSigner } from "./device.ts";
+import { PasskyApiError, invalidInput, invalidResponse } from "./errors.ts";
 
 export type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface CallOptions {
 	body?: unknown;
 	token?: string;
+	/** Signs the request for a session bound to a device key. */
+	proof?: ProofSigner;
 }
 
 export function apiBase(server: string): URL {
@@ -25,17 +28,23 @@ function readError(body: unknown): { code: string; message: string; details: Rec
 	return { code: error.code, message: error.message, details };
 }
 
-export async function call(base: URL, method: Method, path: string, options: CallOptions = {}): Promise<any> {
+/** Sends a request and returns the response as it came. Throws only when the server can not be reached. */
+export async function send(base: URL, method: Method, path: string, options: CallOptions = {}): Promise<Response> {
+	const url = new URL(path, base);
+	// The token and the proof only ever go to the server's API, whatever path a caller passes.
+	if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname)) throw invalidInput("path", "The request path is outside the Passky API.");
+	const body = options.body === undefined ? undefined : JSON.stringify(options.body);
 	const headers = new Headers({ Accept: "application/json" });
 	if (options.token) headers.set("Authorization", `Bearer ${options.token}`);
-	if (options.body !== undefined) headers.set("Content-Type", "application/json");
+	if (body !== undefined) headers.set("Content-Type", "application/json");
+	// The proof covers the path after /api/v1/, so a proxy that serves Passky under another path does not break it.
+	if (options.proof) headers.set("Passky-Proof", await options.proof(method, url.pathname.slice(base.pathname.length) + url.search, body ?? ""));
 
-	let response: Response;
 	try {
-		response = await fetch(new URL(path, base), {
+		return await fetch(url, {
 			method,
 			headers,
-			...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
+			...(body === undefined ? {} : { body }),
 			credentials: "omit",
 			redirect: "error",
 			signal: AbortSignal.timeout(REQUEST_TIMEOUT),
@@ -43,6 +52,10 @@ export async function call(base: URL, method: Method, path: string, options: Cal
 	} catch {
 		throw new PasskyApiError("SERVER_UNREACHABLE", "Server is unreachable.");
 	}
+}
+
+export async function call(base: URL, method: Method, path: string, options: CallOptions = {}): Promise<any> {
+	const response = await send(base, method, path, options);
 
 	const text = await readText(response);
 	if (text === null) throw invalidResponse();

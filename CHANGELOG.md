@@ -1,5 +1,20 @@
 # Changelog
 
+## 10.4.0
+
+### New
+
+- Device-bound sessions with a hybrid post-quantum key exchange. Signing in sends an X448 and ML-KEM-1024 public key (NIST security level 5). When the server binds the session (Passky Server 10.2), both sides derive a 64 byte MAC key with HKDF-SHA-512 that never crosses the network and stays secret while either X448 or ML-KEM-1024 holds. Every request then carries a one-time `Passky-Proof` header with an HMAC-SHA-512 over the method, path, time, token and body, so a session token that leaks without the key is refused, even from the same IP. Older servers ignore the key, and then no proofs are sent.
+- New dependencies: `@rabbit-company/curve448` and `@rabbit-company/ml-kem`.
+- `PasskySession.deviceBound` tells whether the session is bound to this device.
+- `PasskySession.authorizedFetch` sends a request with the token and, for a bound session, its proof, for endpoints the library does not wrap.
+- `SessionSnapshot.device` keeps the MAC key, so a restored session keeps proving its requests. Store snapshots only where the platform keeps secrets safe, as before.
+- A device whose clock is wrong corrects it with the server time and retries once.
+
+### Changed
+
+- A master password change keeps the new session bound to the same MAC key.
+
 ## 10.3.0
 
 ### Changed

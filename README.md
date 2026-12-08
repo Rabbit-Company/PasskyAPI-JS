@@ -78,6 +78,10 @@ try {
 }
 ```
 
+### Device-bound sessions
+
+On Passky Server 10.2 and newer, signing in also runs a hybrid post-quantum key exchange (X448 and ML-KEM-1024) that gives the session a MAC key only this device and the server know. Every request then carries a one-time HMAC-SHA-512 proof, so a session token that leaks without the key is useless. `session.deviceBound` tells whether the server bound the session. The key is saved in `session.snapshot()`, so keep snapshots where the platform keeps secrets safe. For an endpoint the library does not wrap, `session.authorizedFetch(method, path, body)` sends the token and the proof.
+
 ### Remembering key derivation settings
 
 Store `session.kdf` after signing in and pass it as `knownKdf` next time. Sign in then fails with `KDF_DOWNGRADE` when a server offers weaker settings than the account uses.
