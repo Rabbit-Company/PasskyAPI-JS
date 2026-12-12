@@ -51,7 +51,7 @@ export interface EntryTimes {
 	createdAt?: string;
 	/** When the item last changed. */
 	updatedAt?: string;
-	/** When the password or `data` last changed. Moving an item to a folder does not count. */
+	/** When the password of a login last changed, or the password or `data` of any other item. Moving an item to a folder or giving a login a name does not count. */
 	passwordChangedAt?: string;
 }
 

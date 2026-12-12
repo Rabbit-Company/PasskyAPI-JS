@@ -457,6 +457,57 @@ describe.skipIf(serverMissing)("passwords", () => {
 		expect(Date.parse(moved.updatedAt!)).toBeGreaterThan(Date.parse("2020-01-01T10:00:00.000Z"));
 	});
 
+	test("count as changed only when the secret changed", async () => {
+		const { session } = await account();
+		const changedAt = "2020-01-01T10:00:00.000Z";
+		const dates = { createdAt: "2019-03-01T10:00:00.000Z", passwordChangedAt: changedAt };
+		await session.importPasswords([
+			{ ...entry("login.example"), ...dates },
+			{ ...entry("card.example", { kind: "card", username: "", password: "", data: "{}" }), ...dates },
+		]);
+		const { entries } = await session.passwords();
+		const id = (website: string) => entries.find((item) => item.website === website)!.id;
+		// Read the way another device does, which also checks the dates against the vault index.
+		const read = async (website: string) => {
+			const vault = await session.passwords();
+			expect(vault.integrity).toMatchObject({ missing: 0, unexpected: [], damaged: false });
+			return vault.entries.find((item) => item.website === website)!;
+		};
+
+		await session.changePasswords([{ id: id("login.example"), data: JSON.stringify({ email: "ana@example.com" }) }]);
+		const named = await read("login.example");
+		expect(named).toMatchObject({ data: JSON.stringify({ email: "ana@example.com" }), passwordChangedAt: changedAt });
+		expect(Date.parse(named.updatedAt!)).toBeGreaterThan(Date.now() - 60_000);
+
+		expect((await session.updatePassword(named.id, { ...named, data: "", message: "Replaced" })).passwordChangedAt).toBe(changedAt);
+		expect(await read("login.example")).toMatchObject({ message: "Replaced", passwordChangedAt: changedAt });
+
+		await session.changePasswords([
+			{ id: id("login.example"), password: "Changed-Password-1" },
+			{ id: id("card.example"), data: JSON.stringify({ number: "4111111111111111" }) },
+		]);
+		for (const website of ["login.example", "card.example"]) expect(Date.parse((await read(website)).passwordChangedAt!)).toBeGreaterThan(Date.now() - 60_000);
+	});
+
+	test("keep the date of a login in a vault without an index", async () => {
+		const legacy = new PasskyServer(running.url);
+		const username = `dates${Date.now().toString(36)}`;
+		const keys = await deriveKeys(username, masterPassword, null);
+		await legacy.createAccount(username, keys.authenticationHash, `${username}@example.com`, null);
+		const session = (await passky.signIn(username, masterPassword)).session!;
+		const changedAt = "2020-01-01T10:00:00.000Z";
+		await session.importPasswords([{ ...entry("login.example"), createdAt: changedAt, passwordChangedAt: changedAt }]);
+		const read = async () => (await session.passwords()).entries[0]!;
+		const { id } = await read();
+
+		await session.changePasswords([{ id, data: JSON.stringify({ name: "Login" }) }]);
+		expect((await read()).passwordChangedAt).toBe(changedAt);
+		await session.updatePassword(id, { ...(await read()), message: "Replaced" });
+		expect(await read()).toMatchObject({ message: "Replaced", passwordChangedAt: changedAt });
+		await session.changePasswords([{ id, password: "Changed-Password-1" }]);
+		expect(Date.parse((await read()).passwordChangedAt!)).toBeGreaterThan(Date.now() - 60_000);
+	});
+
 	test("are imported together and deleted together", async () => {
 		const { session } = await account();
 

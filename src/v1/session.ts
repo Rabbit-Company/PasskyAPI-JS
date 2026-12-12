@@ -731,6 +731,26 @@ export class PasskySession {
 	}
 
 	/**
+	 * Whether a change gives an item a new secret. The password of a login is its only secret, because `data` holds
+	 * things like its email and its name. Keys, cards and the other items keep their secret in `data`.
+	 */
+	async #secretChanged(current: StoredEncryptedEntry, changes: Partial<Entry>): Promise<boolean> {
+		if (changes.password === undefined && changes.data === undefined) return false;
+		try {
+			const before = await decryptEntry(current, this.#key().vaultKey);
+			const changed = (field: "password" | "data") => changes[field] !== undefined && changes[field] !== before[field];
+			return changed("password") || (changed("data") && (before.kind !== "login" || (changes.kind ?? "login") !== "login"));
+		} catch {
+			return true;
+		}
+	}
+
+	/** Vaults without an index leave the dates to the server, which can not tell a login from a card. */
+	#keepsDate(secretChanged: boolean): boolean {
+		return !secretChanged && this.#indexSupported === true;
+	}
+
+	/**
 	 * Decrypts items saved earlier, for example an offline copy from {@link PasskySession.passwords}.
 	 *
 	 * @param entries - Encrypted items.
@@ -790,12 +810,15 @@ export class PasskySession {
 		const sealed = await translated(encryptEntry(entry, this.#key().vaultKey));
 		const first = new Map<number, string>();
 		let row: StoredEncryptedEntry = { ...sealed, id };
+		let sendTimes = false;
 
 		await this.#indexed(async () => {
 			const current = await this.#base(id, first);
 			const createdAt = current.createdAt ?? now();
 			const time = notBefore(createdAt);
-			row = { ...sealed, id, createdAt, updatedAt: time, passwordChangedAt: time };
+			const secretChanged = await this.#secretChanged(current, entry);
+			sendTimes = this.#keepsDate(secretChanged);
+			row = { ...sealed, id, createdAt, updatedAt: time, passwordChangedAt: secretChanged ? time : (current.passwordChangedAt ?? createdAt) };
 			return {
 				items: (items) => {
 					items.delete(itemHash(current));
@@ -803,7 +826,7 @@ export class PasskySession {
 				},
 				send: (index) =>
 					this.#request("PUT", `passwords/${id}`, {
-						body: index ? { ...sealed, createdAt: row.createdAt, updatedAt: row.updatedAt, passwordChangedAt: row.passwordChangedAt, index } : sealed,
+						body: { ...sealed, ...(index || sendTimes ? entryTimes(row) : {}), ...(index ? { index } : {}) },
 					}),
 			};
 		});
@@ -832,6 +855,7 @@ export class PasskySession {
 		const key = this.#key().vaultKey;
 		const passwords: StoredEncryptedEntry[] = [];
 		const changed: (Partial<EncryptedEntry> & EntryTimes)[] = [];
+		const sendTimes: boolean[] = [];
 
 		for (const { id, ...fields } of changes) {
 			passwordId(id);
@@ -843,15 +867,18 @@ export class PasskySession {
 		await this.#indexed(async () => {
 			passwords.length = 0;
 			changed.length = 0;
+			sendTimes.length = 0;
 			const previous: StoredEncryptedEntry[] = [];
 			for (const { id, ...fields } of changes) {
 				const current = await this.#base(id, first);
 				const sealed = await translated(encryptChanges(fields, key, current));
-				const passwordChanged = sealed.password !== undefined || sealed.data !== undefined;
+				const secretChanged = await this.#secretChanged(current, fields);
 				const createdAt = current.createdAt ?? now();
 				const time = notBefore(createdAt);
-				const times = { createdAt, updatedAt: time, passwordChangedAt: passwordChanged ? time : (current.passwordChangedAt ?? createdAt) };
+				const times = { createdAt, updatedAt: time, passwordChangedAt: secretChanged ? time : (current.passwordChangedAt ?? createdAt) };
 
+				// Without a new password or data the server keeps the date by itself.
+				sendTimes.push(this.#keepsDate(secretChanged) && (fields.password !== undefined || fields.data !== undefined));
 				previous.push(current);
 				changed.push({ ...sealed, ...times });
 				passwords.push({ ...current, ...sealed, ...times });
@@ -867,7 +894,7 @@ export class PasskySession {
 					this.#request("PATCH", "passwords", {
 						body: index
 							? { passwords: passwords.map(({ id }, position) => ({ id, ...changed[position] })), index }
-							: { passwords: passwords.map(({ id }, position) => ({ id, ...withoutTimes(changed[position]!) })) },
+							: { passwords: passwords.map(({ id }, position) => ({ id, ...(sendTimes[position] ? changed[position] : withoutTimes(changed[position]!)) })) },
 					}),
 			};
 		});

@@ -1,5 +1,13 @@
 # Changelog
 
+## 10.4.1
+
+### Fixed
+
+- `passwordChangedAt` of a login now moves only when its password changes. Before, any change to `data` counted as a new password, such as giving the login a name, an email or a linked app. Cards, keys, notes and other items keep their secret in `data`, so there a change to `data` still counts.
+- `updatePassword` follows the same rule. Replacing an item without changing its secret keeps the date.
+- Vaults without an index, which belong to accounts with legacy encryption, need Passky Server 10.1 for this. On older servers the date still moves as before.
+
 ## 10.4.0
 
 ### New
