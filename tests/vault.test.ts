@@ -9,6 +9,7 @@ import {
 	emptyEntry,
 	encryptChanges,
 	encryptEntry,
+	knownEntryKind,
 	entryFields,
 	reencryptEntries,
 	validateEntry,
@@ -398,7 +399,7 @@ describe("items that are not logins", () => {
 	});
 
 	test("refuse unknown types and oversized content", () => {
-		expect(validateEntry({ ...sshKey, kind: "credit-card" as never })).toBe(ErrorCode.INVALID_ENTRY_KIND);
+		expect(validateEntry({ ...sshKey, kind: "Credit card" })).toBe(ErrorCode.INVALID_ENTRY_KIND);
 		expect(validateEntry({ ...sshKey, data: "x".repeat(65_537) })).toBe(ErrorCode.INVALID_ENTRY_DATA);
 		expect(validateEntry({ ...sshKey, data: "x".repeat(65_536) })).toBeNull();
 	});
@@ -408,6 +409,17 @@ describe("items that are not logins", () => {
 
 		expect((await encryptEntry(big, modernKey())).data.length).toBeLessThanOrEqual(140_000);
 		expect((await encryptEntry(big, legacyKey)).data.length).toBeLessThanOrEqual(140_000);
+	});
+
+	test("from a newer app keep their type, also when they are encrypted again", async () => {
+		const [source, target] = [modernKey(), modernKey()];
+		const future = emptyEntry({ website: "Home Wi-Fi", kind: "wifi-network", data: "{}" });
+		const stored = { ...(await encryptEntry(future, source)), id: 1 };
+		const [moved] = await reencryptEntries([stored], source, target);
+
+		expect(await decryptEntry(moved!, target)).toEqual({ ...future, id: 1 });
+		expect(knownEntryKind("wifi-network")).toBe(false);
+		expect(knownEntryKind("identity")).toBe(true);
 	});
 
 	test("read legacy rows from older servers and clients as logins", async () => {

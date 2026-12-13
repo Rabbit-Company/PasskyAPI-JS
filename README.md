@@ -123,8 +123,10 @@ Every entry has nine fields, and all of them are encrypted on the device:
 | `folder`   | Folder name                                                                        |
 | `favorite` | Favorite flag                                                                      |
 | `otp`      | Two factor secret or `otpauth://` URI                                              |
-| `kind`     | `login`, `ssh-key`, `pgp-key`, `passkey`, `note` or `card`                         |
+| `kind`     | `login`, `ssh-key`, `pgp-key`, `passkey`, `note`, `card` or `identity`             |
 | `data`     | Content that depends on `kind`, such as a key pair or card, up to 65536 characters |
+
+A vault can also hold item types that a newer app added. They keep their `kind`, and `knownEntryKind` returns `false` for them, so an app can say that it needs an update instead of showing them as logins.
 
 `emptyEntry` creates a login with every field empty and `validateEntry` checks the fields before they are encrypted. Besides the character limits, it checks that each field still fits once encrypted: letters with accents, other alphabets and emoji take 2 to 4 bytes each, so such text holds fewer characters. `Validate.byteLimits` lists the limit of each field in UTF-8 bytes. Servers older than 10 only store the website, username, password and note, and `getKdf` reports `entryFields: false` for them so clients can hide the rest.
 

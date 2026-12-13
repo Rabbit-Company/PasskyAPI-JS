@@ -14,11 +14,26 @@ import Validate from "./validate.ts";
  */
 export type VaultKey = { format: "legacy"; key: string } | { format: "xchacha20poly1305"; key: Uint8Array };
 
-/** Every item type a vault can hold. */
-export const entryKinds = ["login", "ssh-key", "pgp-key", "passkey", "note", "card"] as const;
+/** Every item type this version knows. A vault can also hold types that a newer app added. */
+export const entryKinds = ["login", "ssh-key", "pgp-key", "passkey", "note", "card", "identity"] as const;
 
-/** The type of an item: a login, SSH key, PGP key, passkey, secure note or payment card. */
-export type EntryKind = (typeof entryKinds)[number];
+/**
+ * The type of an item: a login, SSH key, PGP key, passkey, secure note, payment card or identity. Any other text is a
+ * type that a newer app added. Show such an item as one that needs an update, and never as a login.
+ */
+export type EntryKind = (typeof entryKinds)[number] | (string & {});
+
+const KIND = /^[a-z][a-z0-9-]{0,31}$/;
+
+/**
+ * Whether this version knows an item type.
+ *
+ * @param kind - The {@link Entry.kind} of an item.
+ * @returns `false` for types that a newer app added.
+ */
+export function knownEntryKind(kind: string): kind is (typeof entryKinds)[number] {
+	return (entryKinds as readonly string[]).includes(kind);
+}
 
 /** Most characters the `data` field of an item may hold before encryption. */
 export const MAX_ENTRY_DATA = 65_536;
@@ -175,7 +190,7 @@ const plainChecks: Record<Field, { valid: (value: never) => boolean; error: Erro
 	folder: { valid: Validate.folder, error: ErrorCode.INVALID_FOLDER },
 	favorite: { valid: (value: boolean) => typeof value === "boolean", error: ErrorCode.INVALID_ENCRYPTED_FAVORITE },
 	otp: { valid: Validate.otpSecret, error: ErrorCode.INVALID_OTP_SECRET },
-	kind: { valid: (value: string) => (entryKinds as readonly string[]).includes(value), error: ErrorCode.INVALID_ENTRY_KIND },
+	kind: { valid: (value: string) => KIND.test(value), error: ErrorCode.INVALID_ENTRY_KIND },
 	data: { valid: Validate.entryData, error: ErrorCode.INVALID_ENTRY_DATA },
 };
 
@@ -272,7 +287,8 @@ export async function decryptEntry(entry: EncryptedEntry & { id?: number }, key:
 		folder: text.folder!,
 		favorite: text.favorite === "1",
 		otp: text.otp!,
-		kind: (entryKinds as readonly string[]).includes(text.kind!) ? (text.kind as EntryKind) : "login",
+		// Types from newer apps stay as they are, so encrypting the item again does not turn it into a login.
+		kind: KIND.test(text.kind!) ? text.kind! : "login",
 		data: text.data!,
 	};
 	if (entry.id !== undefined) decrypted.id = entry.id;

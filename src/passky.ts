@@ -51,6 +51,7 @@ export {
 	encryptEntry,
 	entryFields,
 	entryKinds,
+	knownEntryKind,
 	entryTimes,
 	MAX_ENTRY_DATA,
 	reencryptEntries,

@@ -133,17 +133,28 @@ export type VaultKey = {
 	format: "xchacha20poly1305";
 	key: Uint8Array;
 };
-/** Every item type a vault can hold. */
+/** Every item type this version knows. A vault can also hold types that a newer app added. */
 export declare const entryKinds: readonly [
 	"login",
 	"ssh-key",
 	"pgp-key",
 	"passkey",
 	"note",
-	"card"
+	"card",
+	"identity"
 ];
-/** The type of an item: a login, SSH key, PGP key, passkey, secure note or payment card. */
-export type EntryKind = (typeof entryKinds)[number];
+/**
+ * The type of an item: a login, SSH key, PGP key, passkey, secure note, payment card or identity. Any other text is a
+ * type that a newer app added. Show such an item as one that needs an update, and never as a login.
+ */
+export type EntryKind = (typeof entryKinds)[number] | (string & {});
+/**
+ * Whether this version knows an item type.
+ *
+ * @param kind - The {@link Entry.kind} of an item.
+ * @returns `false` for types that a newer app added.
+ */
+export declare function knownEntryKind(kind: string): kind is (typeof entryKinds)[number];
 /** Most characters the `data` field of an item may hold before encryption. */
 export declare const MAX_ENTRY_DATA = 65536;
 /** A decrypted vault item. Create one with {@link emptyEntry}. */

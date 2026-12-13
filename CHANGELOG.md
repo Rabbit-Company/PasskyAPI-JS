@@ -1,5 +1,17 @@
 # Changelog
 
+## 10.5.0
+
+### New
+
+- New item type `identity`, for a name, contact details and an address. Like cards, identities keep their content in `data`.
+- `knownEntryKind(kind)` tells whether this version knows an item type.
+
+### Changed
+
+- Items of a type this version does not know keep their `kind`. Before, they were read as logins, and encrypting them again, such as after a master password change, turned them into logins for good. `EntryKind` now also allows other text, so check it with `knownEntryKind` before you treat an item as one of the known types.
+- `validateEntry` accepts any `kind` of up to 32 lowercase letters, digits and hyphens that starts with a letter. `INVALID_ENTRY_KIND` is now only for text that can not be a type.
+
 ## 10.4.1
 
 ### Fixed
