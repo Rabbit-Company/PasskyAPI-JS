@@ -1436,7 +1436,7 @@ export interface Vault extends DecryptedVault {
 	/** The result of checking the items against the vault index. */
 	integrity: VaultIntegrity;
 }
-export type Opener = (token: string, account: AccountDetails, device: DeviceKey | null) => PasskySession;
+export type Opener = (token: string, account: AccountDetails, device: DeviceKey | null, ipBound: boolean) => PasskySession;
 /** A vault key in a form that can be saved as JSON. Xchacha20poly1305 keys are base64. */
 export type StoredVaultKey = {
 	format: "legacy";
@@ -1467,6 +1467,8 @@ export interface SessionSnapshot {
 	vaultRevision?: number;
 	/** The key the session is bound to, when the server binds sessions to devices. */
 	device?: StoredDeviceKey;
+	/** Present and `false` when the session may change networks. See {@link PasskySession.ipBound}. */
+	ipBound?: false;
 }
 /**
  * A sign in that waits for a second factor. Get one from {@link Passky.signIn} or {@link PasskySession.renew}.
@@ -1490,6 +1492,7 @@ export declare class SecondFactorChallenge {
 	private readonly kdf;
 	private readonly authenticationHash;
 	private readonly opener;
+	private readonly ipBound;
 	/** The second factors the account accepts. */
 	methods: SecondFactorMethod[];
 	private securityKeyOptions;
@@ -1502,8 +1505,9 @@ export declare class SecondFactorChallenge {
 	 * @param kdf - The account's key derivation settings.
 	 * @param authenticationHash - The hash derived from the master password.
 	 * @param opener - Turns the new token into a session.
+	 * @param ipBound - `false` to ask for a session that keeps working when the device changes networks.
 	 */
-	constructor(base: URL, username: string, kdf: string | null, authenticationHash: string, opener: Opener);
+	constructor(base: URL, username: string, kdf: string | null, authenticationHash: string, opener: Opener, ipBound?: boolean);
 	/**
 	 * Takes the methods and security key options from a `SECOND_FACTOR_REQUIRED` error.
 	 *
@@ -1591,9 +1595,10 @@ export declare class PasskySession {
 	 * @param username - The account's username.
 	 * @param kdf - The account's key derivation settings.
 	 * @param keys - Keys derived from the master password.
+	 * @param ipBound - `false` to ask for a session that keeps working when the device changes networks.
 	 * @returns A challenge that opens a session with these keys.
 	 */
-	static challenge(base: URL, username: string, kdf: string | null, keys: AccountKeys): SecondFactorChallenge;
+	static challenge(base: URL, username: string, kdf: string | null, keys: AccountKeys, ipBound?: boolean): SecondFactorChallenge;
 	/** Whether the vault key was removed with {@link PasskySession.lock}. */
 	get locked(): boolean;
 	/** The account's username. */
@@ -1616,6 +1621,13 @@ export declare class PasskySession {
 	authorizedFetch(method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE", path: string, body?: unknown): Promise<Response>;
 	/** Whether the server bound this session to a key on this device, so the token alone is useless. */
 	get deviceBound(): boolean;
+	/**
+	 * Whether the server keeps this session on the IP it signed in from. Only a sign in with `ipBound: false` can turn
+	 * it off, and the server then still keeps web sessions bound. {@link PasskySession.bindToIp} turns it on again.
+	 */
+	get ipBound(): boolean;
+	/** Binds this session to the IP it uses now. Requests from any other network then need a new sign in. */
+	bindToIp(): Promise<void>;
 	/**
 	 * Checks a master password on the device, without a request.
 	 *
@@ -1899,6 +1911,12 @@ export interface Registration {
 export interface SignInOptions {
 	/** The key derivation settings this device saw last time. Sign in fails with `KDF_DOWNGRADE` when the server asks for weaker ones. */
 	knownKdf?: string | null;
+	/**
+	 * Set to `false` to keep the session working when the device changes networks. Servers allow it only for sessions
+	 * bound to this device that report an app or extension as their client, and keep every other session bound to its
+	 * IP. Defaults to `true`. See {@link PasskySession.ipBound}.
+	 */
+	ipBound?: boolean;
 }
 /** The result of {@link Passky.signIn}: an open session, or a challenge when the account has a second factor. */
 export type SignIn = {

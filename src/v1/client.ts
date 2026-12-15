@@ -22,6 +22,12 @@ export interface Registration {
 export interface SignInOptions {
 	/** The key derivation settings this device saw last time. Sign in fails with `KDF_DOWNGRADE` when the server asks for weaker ones. */
 	knownKdf?: string | null;
+	/**
+	 * Set to `false` to keep the session working when the device changes networks. Servers allow it only for sessions
+	 * bound to this device that report an app or extension as their client, and keep every other session bound to its
+	 * IP. Defaults to `true`. See {@link PasskySession.ipBound}.
+	 */
+	ipBound?: boolean;
 }
 
 /** The result of {@link Passky.signIn}: an open session, or a challenge when the account has a second factor. */
@@ -132,7 +138,7 @@ export class Passky {
 		if (isKdfDowngrade(options.knownKdf ?? null, kdf)) throw new PasskyApiError("KDF_DOWNGRADE", "Server asked for weaker security than this account uses.");
 
 		const keys = await translated(deriveKeys(account, password, kdf));
-		const challenge = PasskySession.challenge(this.base, account, kdf, keys);
+		const challenge = PasskySession.challenge(this.base, account, kdf, keys, options.ipBound !== false);
 
 		try {
 			return { session: await challenge.open({}), secondFactor: null };

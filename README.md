@@ -63,7 +63,7 @@ const { backupCodes } = await session.addSecurityKey("Blue key", register);
 
 ### Ended and revoked sessions
 
-Sessions end after 30 minutes without requests, after 12 hours, or when the IP address changes. Requests then get a new session on their own with the keys the unlocked session holds. When the account uses two factor authentication, they throw `UNAUTHORIZED` instead, and `session.renew()` returns the challenge to submit.
+Sessions end when they go unused for too long, when they reach their longest lifetime, or when the IP address changes. The server decides how long: on current servers a web session lasts 4 hours without requests and 24 hours at most, and a device-bound session of an app or extension 14 days and 30 days. Requests then get a new session on their own with the keys the unlocked session holds. When the account uses two factor authentication, they throw `UNAUTHORIZED` instead, and `session.renew()` returns the challenge to submit.
 
 A session revoked from another device, or ended by a master password change, is not renewed. Requests throw `UNAUTHORIZED`, and `sessionRevoked(error)` is true. Ask for the master password and sign in again. This needs Passky Server 10.2.
 
@@ -81,6 +81,16 @@ try {
 ### Device-bound sessions
 
 On Passky Server 10.2 and newer, signing in also runs a hybrid post-quantum key exchange (X448 and ML-KEM-1024) that gives the session a MAC key only this device and the server know. Every request then carries a one-time HMAC-SHA-512 proof, so a session token that leaks without the key is useless. `session.deviceBound` tells whether the server bound the session. The key is saved in `session.snapshot()`, so keep snapshots where the platform keeps secrets safe. For an endpoint the library does not wrap, `session.authorizedFetch(method, path, body)` sends the token and the proof.
+
+### Changing networks
+
+Every session is bound to the IP address it signed in from. An app or extension can ask at sign in to keep its session when the device changes networks, such as from Wi-Fi to mobile data:
+
+```ts
+const login = await passky.signIn("ana.novak", "4d7f2a9c1e8b", { ipBound: false });
+```
+
+The server allows it only for a device-bound session whose client reports an app or extension type, so the token still needs the key on this device. `session.ipBound` tells whether the session is bound to its IP, and the snapshot keeps it. `await session.bindToIp()` binds the session to the IP it uses now. A running session can not be loosened again. That takes a new sign in. Servers without this feature ignore the option and keep the session bound.
 
 ### Remembering key derivation settings
 

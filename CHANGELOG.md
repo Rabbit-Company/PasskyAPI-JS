@@ -1,5 +1,13 @@
 # Changelog
 
+## 10.6.0
+
+### New
+
+- `signIn` takes `ipBound: false` to ask for a session that keeps working when the device changes networks. Servers allow it only for device-bound sessions of apps and extensions. Older servers ignore it.
+- `PasskySession.ipBound` tells whether the session is bound to its IP. `snapshot()` keeps it, and `renew()` asks for the same again.
+- `PasskySession.bindToIp()` binds a session to the IP it uses now.
+
 ## 10.5.0
 
 ### New

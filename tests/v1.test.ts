@@ -303,6 +303,37 @@ describe.skipIf(serverMissing)("device-bound sessions", () => {
 		expect((await session.authorizedFetch("GET", "sessions")).status).toBe(200);
 	});
 
+	test("stay on the sign in IP unless the sign in asked to follow the device", async () => {
+		const { session } = await account();
+		expect(session.ipBound).toBe(true);
+		expect(session.snapshot().ipBound).toBeUndefined();
+	});
+
+	test("keep a session that follows the device through snapshots and renewals until it is bound again", async () => {
+		const { username } = await account();
+		const session = opened(await passky.signIn(username, masterPassword, { ipBound: false }));
+		expect(session.ipBound).toBe(false);
+		expect((await session.authorizedFetch("PATCH", "sessions/current", { client: "linux", version: "10.7.0" })).status).toBe(204);
+
+		const restored = PasskySession.restore(JSON.parse(JSON.stringify(session.snapshot())));
+		expect(restored.snapshot().ipBound).toBe(false);
+		expect(restored.ipBound).toBe(false);
+		expect(await restored.renew()).toBeNull();
+		expect(restored.ipBound).toBe(false);
+		expect(PasskySession.restore({ ...restored.snapshot(), device: undefined }).ipBound).toBe(true);
+
+		expect((await restored.authorizedFetch("PATCH", "sessions/current", { client: "linux", version: "10.7.0" })).status).toBe(204);
+		const listed = async () =>
+			((await (await restored.authorizedFetch("GET", "sessions")).json()) as { sessions: { current: boolean; ipBound: boolean }[] }).sessions.find(
+				(item) => item.current,
+			)?.ipBound;
+		expect(await listed()).toBe(false);
+		await restored.bindToIp();
+		expect(restored.ipBound).toBe(true);
+		expect(restored.snapshot().ipBound).toBeUndefined();
+		expect(await listed()).toBe(true);
+	});
+
 	test("sign requests the library does not wrap", async () => {
 		const { session } = await account();
 		const response = await session.authorizedFetch("PATCH", "sessions/current", { client: "linux", version: "10.4.0" });

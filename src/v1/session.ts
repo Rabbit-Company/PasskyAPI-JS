@@ -90,7 +90,7 @@ const now = () => new Date().toISOString();
 /** The current time, but never before the item was created, as the server stores it. */
 const notBefore = (createdAt: string) => new Date(Math.max(Date.now(), Date.parse(createdAt))).toISOString();
 
-type Opener = (token: string, account: AccountDetails, device: DeviceKey | null) => PasskySession;
+type Opener = (token: string, account: AccountDetails, device: DeviceKey | null, ipBound: boolean) => PasskySession;
 
 /** A vault key in a form that can be saved as JSON. Xchacha20poly1305 keys are base64. */
 export type StoredVaultKey = { format: "legacy"; key: string } | { format: "xchacha20poly1305"; key: string };
@@ -114,6 +114,8 @@ export interface SessionSnapshot {
 	vaultRevision?: number;
 	/** The key the session is bound to, when the server binds sessions to devices. */
 	device?: StoredDeviceKey;
+	/** Present and `false` when the session may change networks. See {@link PasskySession.ipBound}. */
+	ipBound?: false;
 }
 
 function toBase64(bytes: Uint8Array): string {
@@ -189,6 +191,7 @@ export class SecondFactorChallenge {
 	 * @param kdf - The account's key derivation settings.
 	 * @param authenticationHash - The hash derived from the master password.
 	 * @param opener - Turns the new token into a session.
+	 * @param ipBound - `false` to ask for a session that keeps working when the device changes networks.
 	 */
 	constructor(
 		private readonly base: URL,
@@ -196,6 +199,7 @@ export class SecondFactorChallenge {
 		private readonly kdf: string | null,
 		private readonly authenticationHash: string,
 		private readonly opener: Opener,
+		private readonly ipBound = true,
 	) {}
 
 	/**
@@ -222,8 +226,10 @@ export class SecondFactorChallenge {
 		// One key exchange for every attempt of this sign in. Servers that do not bind sessions ignore the key.
 		if (this.exchange === undefined) this.exchange = DeviceKeyExchange.supported ? await DeviceKeyExchange.start().catch(() => null) : null;
 		const exchange = this.exchange;
+		// Only a session bound to this device may leave its IP, so the choice is sent only with a device key.
+		const network = exchange && !this.ipBound ? { ipBound: false } : {};
 		const response = await call(this.base, "POST", "sessions", {
-			body: { username: this.username, password: this.authenticationHash, ...factor, ...(exchange ? { deviceKey: exchange.publicKey } : {}) },
+			body: { username: this.username, password: this.authenticationHash, ...factor, ...(exchange ? { deviceKey: exchange.publicKey } : {}), ...network },
 		});
 		const { token } = shape.session(response);
 		const account = shape.account(response.account);
@@ -237,7 +243,7 @@ export class SecondFactorChallenge {
 			device = await exchange.complete(response.deviceCiphertext);
 			device.synchronize(response.serverTime);
 		} else exchange?.wipe();
-		return this.opener(token, account, device);
+		return this.opener(token, account, device, !(device && response.ipBound === false));
 	}
 
 	/**
@@ -322,6 +328,8 @@ export class PasskySession {
 	#known = 0;
 	/** Whether the last check found the vault as its index describes it. Changes wait until it does. */
 	#intact = true;
+	/** Whether the server keeps this session on the IP it signed in from. */
+	#ipBound = true;
 
 	/**
 	 * Creates a session. Use {@link Passky.signIn} or {@link PasskySession.restore} instead.
@@ -372,6 +380,7 @@ export class PasskySession {
 		const device = snapshot.device === undefined ? null : DeviceKey.restore(snapshot.device);
 		const session = new PasskySession(base, snapshot.token, account, keys ?? { authenticationHash: "", vaultKey: { format: "legacy", key: "" } }, device);
 		session.check = snapshot.check;
+		session.#ipBound = !(device && snapshot.ipBound === false);
 		session.keys = keys;
 		if (Number.isSafeInteger(snapshot.vaultRevision) && snapshot.vaultRevision! > 0) session.#known = snapshot.vaultRevision!;
 
@@ -400,6 +409,7 @@ export class PasskySession {
 			keys: keys && vaultKey ? { authenticationHash: keys.authenticationHash, vaultKey } : null,
 			...(this.#known > 0 ? { vaultRevision: this.#known } : {}),
 			...(this.device ? { device: structuredClone(this.device.stored) } : {}),
+			...(this.#ipBound ? {} : { ipBound: false as const }),
 		};
 	}
 
@@ -410,15 +420,21 @@ export class PasskySession {
 	 * @param username - The account's username.
 	 * @param kdf - The account's key derivation settings.
 	 * @param keys - Keys derived from the master password.
+	 * @param ipBound - `false` to ask for a session that keeps working when the device changes networks.
 	 * @returns A challenge that opens a session with these keys.
 	 */
-	static challenge(base: URL, username: string, kdf: string | null, keys: AccountKeys): SecondFactorChallenge {
+	static challenge(base: URL, username: string, kdf: string | null, keys: AccountKeys, ipBound = true): SecondFactorChallenge {
 		return new SecondFactorChallenge(
 			base,
 			username,
 			kdf,
 			keys.authenticationHash,
-			(token, account, device) => new PasskySession(base, token, account, keys, device),
+			(token, account, device, bound) => {
+				const session = new PasskySession(base, token, account, keys, device);
+				session.#ipBound = bound;
+				return session;
+			},
+			ipBound,
 		);
 	}
 
@@ -510,6 +526,20 @@ export class PasskySession {
 		return this.device !== null;
 	}
 
+	/**
+	 * Whether the server keeps this session on the IP it signed in from. Only a sign in with `ipBound: false` can turn
+	 * it off, and the server then still keeps web sessions bound. {@link PasskySession.bindToIp} turns it on again.
+	 */
+	get ipBound(): boolean {
+		return this.#ipBound;
+	}
+
+	/** Binds this session to the IP it uses now. Requests from any other network then need a new sign in. */
+	async bindToIp(): Promise<void> {
+		await this.#request("PATCH", "sessions/current", { body: { ipBound: true } });
+		this.#ipBound = true;
+	}
+
 	async #confirm(masterPassword: string): Promise<string> {
 		const { authenticationHash, vaultKey } = await translated(deriveKeys(this.username, masterPassword, this.kdf));
 		if (vaultKey.format === "xchacha20poly1305") vaultKey.key.fill(0);
@@ -566,12 +596,20 @@ export class PasskySession {
 	async renew(): Promise<SecondFactorChallenge | null> {
 		if (!this.token) throw new PasskyApiError("UNAUTHORIZED", "Sign in to continue.", 401);
 
-		const challenge = new SecondFactorChallenge(this.base, this.username, this.kdf, this.#key().authenticationHash, (token, account, device) => {
-			this.token = token;
-			this.device = device;
-			this.details = account;
-			return this;
-		});
+		const challenge = new SecondFactorChallenge(
+			this.base,
+			this.username,
+			this.kdf,
+			this.#key().authenticationHash,
+			(token, account, device, ipBound) => {
+				this.token = token;
+				this.device = device;
+				this.details = account;
+				this.#ipBound = ipBound;
+				return this;
+			},
+			this.#ipBound,
+		);
 
 		try {
 			await challenge.open({});
@@ -1034,6 +1072,8 @@ export class PasskySession {
 			token = shape.session(response).token;
 			// The new session stays bound to this device's key on servers that bind sessions.
 			if (response.deviceBound !== true) this.device = null;
+			// The server binds the new session to the IP of this request.
+			this.#ipBound = true;
 		} catch (error) {
 			this.#wipe(keys);
 			throw error;
